@@ -8,6 +8,8 @@
 
 use fabric_types::{FabricError, Result, Scope, TaskContract};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Result of checking a task's changed paths against its allowed scope.
@@ -225,12 +227,88 @@ pub fn workspace_committed_paths(workspace: &Path, baseline: &str) -> Result<Vec
 /// uncommitted changes (`git status`). A worker commit of in-scope files
 /// is fine — it is still checked against `allowed_scope`. Sorted and
 /// deduplicated. Fail-closed on any git failure.
+//
+// FIX-6 (DS4): this git-derived footprint is no longer the primary scope
+// signal — the filesystem walk (`snapshot_workspace_tree`) is. It stays as
+// a second layer: it catches committed-then-deleted strays, which are not
+// on disk at collection and therefore invisible to the walk.
 pub fn workspace_footprint(workspace: &Path, baseline: &str) -> Result<Vec<String>> {
     let mut paths = workspace_committed_paths(workspace, baseline)?;
     paths.extend(workspace_changed_paths(workspace)?);
     paths.sort();
     paths.dedup();
     Ok(paths)
+}
+
+/// Snapshot the workspace's file tree as ground truth: every file and
+/// symlink under `workspace`, mapped from workspace-relative `/`-joined
+/// path to `sha256:` content digest.
+///
+/// Rules (all deliberate):
+/// - The top-level `.git` entry (file or dir) is skipped — driver plumbing,
+///   not worker output. Nested `.git` dirs are NOT skipped: their contents
+///   are recorded as ordinary paths.
+/// - Symlinks are recorded but never followed (no escaping the workspace);
+///   the recorded digest covers the link target string.
+/// - Ignore files are deliberately NOT consulted — no `.gitignore`, no
+///   `info/exclude`, no `.gitattributes`. This is raw filesystem truth, so
+///   a worker that blinds git's view (DS4-001: poisoning the main repo's
+///   `info/exclude`) cannot hide from it.
+/// - Non-regular files (fifos, sockets, devices) are recorded with a fixed
+///   marker digest so their appearance still registers as a new path.
+///
+/// Sorted by path (BTreeMap). Fail-closed on any IO error — a walk that
+/// cannot complete is never treated as an empty tree.
+pub fn snapshot_workspace_tree(workspace: &Path) -> Result<BTreeMap<String, String>> {
+    fn fail(op: &str, path: &Path, e: std::io::Error) -> FabricError {
+        FabricError::VerificationFailure(format!(
+            "scope walk: {op} {}: {e}",
+            path.display()
+        ))
+    }
+
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    let mut stack = vec![workspace.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir).map_err(|e| fail("cannot read dir", &dir, e))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| fail("bad dir entry", &dir, e))?;
+            let path = entry.path();
+            // Skip only the top-level .git plumbing.
+            if path.parent() == Some(workspace) && entry.file_name() == ".git" {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(workspace)
+                .map_err(|e| {
+                    FabricError::VerificationFailure(format!(
+                        "scope walk: cannot relativize {}: {e}",
+                        path.display()
+                    ))
+                })?
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            let ft = entry.file_type().map_err(|e| fail("cannot stat", &path, e))?;
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_symlink() {
+                let target = std::fs::read_link(&path).map_err(|e| fail("cannot read link", &path, e))?;
+                let mut h = Sha256::new();
+                h.update(b"symlink\x00");
+                h.update(target.as_os_str().as_encoded_bytes());
+                out.insert(rel, format!("sha256:{:x}", h.finalize()));
+            } else if ft.is_file() {
+                let bytes = std::fs::read(&path).map_err(|e| fail("cannot read file", &path, e))?;
+                out.insert(rel, format!("sha256:{:x}", Sha256::digest(&bytes)));
+            } else {
+                // Fifo, socket, device: presence matters, content is meaningless.
+                out.insert(rel, "special:non-regular".to_string());
+            }
+        }
+    }
+    Ok(out)
 }
 /// Parse `git status --porcelain=v1` output into workspace-relative paths.
 /// Rename/copy entries (`R  old -> new`, quoted or bare) yield the
@@ -697,5 +775,92 @@ mod tests {
             .unwrap();
         assert!(out.status.success());
         String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    // --- snapshot_workspace_tree (FIX-6 / DS4) ---
+
+    #[test]
+    fn walk_records_files_and_skips_top_git() {
+        let dir = temp_git_repo("walk");
+        std::fs::write(dir.join("a.txt"), b"a\n").unwrap();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub").join("b.txt"), b"b\n").unwrap();
+
+        let snap = snapshot_workspace_tree(&dir).unwrap();
+        let mut keys: Vec<&str> = snap.keys().map(|s| s.as_str()).collect();
+        keys.sort();
+        // base.txt (tracked), a.txt, sub/b.txt. The top-level .git is
+        // skipped; nothing else is.
+        assert_eq!(keys, vec!["a.txt", "base.txt", "sub/b.txt"]);
+        assert!(snap["a.txt"].starts_with("sha256:"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn walk_ignores_ignore_files() {
+        // DS4-001 core property: ignore machinery is not consulted.
+        let dir = temp_git_repo("walkignore");
+        std::fs::write(dir.join(".gitignore"), b"*.log\n").unwrap();
+        std::fs::write(dir.join("hidden.log"), b"still seen\n").unwrap();
+        // Poison info/exclude the way the DS4 probe did.
+        std::fs::write(dir.join(".git").join("info").join("exclude"), b"hidden.log\n").unwrap();
+
+        let snap = snapshot_workspace_tree(&dir).unwrap();
+        assert!(
+            snap.contains_key("hidden.log"),
+            "walk must not respect .gitignore or info/exclude"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn walk_detects_content_change_and_does_not_follow_symlinks() {
+        let dir = temp_git_repo("walksym");
+        std::fs::write(dir.join("f.txt"), b"v1\n").unwrap();
+        let before = snapshot_workspace_tree(&dir).unwrap();
+
+        std::fs::write(dir.join("f.txt"), b"v2\n").unwrap();
+        let after = snapshot_workspace_tree(&dir).unwrap();
+        assert_ne!(before["f.txt"], after["f.txt"], "content change must change the digest");
+
+        // Symlink recorded, target not descended into.
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        std::fs::write(dir.join("real").join("inside.txt"), b"x\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("real", dir.join("link")).unwrap();
+        let snap = snapshot_workspace_tree(&dir).unwrap();
+        assert!(snap.contains_key("link"), "symlink itself is recorded");
+        assert!(
+            !snap.keys().any(|k| k.starts_with("link/")),
+            "symlink target must not be walked"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn walk_records_nested_git_dirs() {
+        // Only the top-level .git is plumbing; a worker-created nested
+        // .git dir is ordinary (suspicious) content.
+        let dir = temp_git_repo("walknested");
+        std::fs::create_dir_all(dir.join("sub").join(".git")).unwrap();
+        std::fs::write(dir.join("sub").join(".git").join("planted"), b"x\n").unwrap();
+
+        let snap = snapshot_workspace_tree(&dir).unwrap();
+        assert!(snap.contains_key("sub/.git/planted"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn walk_missing_dir_is_error() {
+        let missing = std::env::temp_dir().join(format!(
+            "fix6-walk-missing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&missing);
+        let err = snapshot_workspace_tree(&missing).unwrap_err();
+        assert!(
+            matches!(err, FabricError::VerificationFailure(_)),
+            "expected VerificationFailure, got {err:?}"
+        );
     }
 }
