@@ -1,0 +1,295 @@
+{
+  "audit_id": "RT2",
+  "audit_title": "Authority and security boundaries",
+  "candidate": "2511018a6c46b64072f41d5cccf813f015155eeb",
+  "candidate_tag": "candidate/rt-audit-1",
+  "date": "2026-10-10",
+  "findings": [
+    {
+      "affected_requirements": [
+        "T072"
+      ],
+      "disposition": "open",
+      "evidence": {
+        "code": [
+          "crates/fabric-driver/src/driver.rs run(): dispatch->wait->gate loop contains zero calls to fabric_workspace::scope::check_scope / ScopeReport::enforce and zero calls to fabric_workspace::diff::capture",
+          "crates/fabric-workspace/src/scope.rs check_scope/enforce exist as library code with no callers in fabric-driver (verified via grep)",
+          "driver.rs loads allowed_scope into the contract; the contract scope is never read again in the gate path"
+        ],
+        "probe": "RT2-P3 (/tmp/rt2-p3): seeder did the required work (out.txt in workspace) AND wrote ESCAPE-P3.txt into the run_dir root and into the driver outbox dir. Result: outcome Complete, PX-1 gate pass, verified true. Driver detected nothing; escape files present on disk after the run."
+      },
+      "finding_id": "RT2-001",
+      "mitigation_hypothesis": "After receipt collection and before verifier gating, capture the workspace diff (diff::capture against the pinned base commit) and run check_scope against the contract; a non-clean ScopeReport fails the gate. Persist the diff artifact and scope report alongside the verdict receipt.",
+      "proposed_regression_test": "driver test: seed a worker that writes the required output plus one file outside allowed_scope; assert gate is not pass and the scope report lists the violation.",
+      "reproduction_steps": [
+        "Build the driver example at the candidate.",
+        "Manifest: 1 task, acceptance file-exists:out.txt, allowed_scope [out.txt]; verifiers.json with a file-exists check script.",
+        "Worker: write out.txt into its workspace (verifier passes) and write ESCAPE.txt into the run_dir root.",
+        "Observe: gate pass, outcome Complete; ESCAPE.txt exists and is unmentioned in the report."
+      ],
+      "severity": "HIGH",
+      "title": "Scope enforcement (T072) not wired into the driver gate path - out-of-workspace writes are invisible"
+    },
+    {
+      "affected_requirements": [
+        "T032",
+        "T063"
+      ],
+      "disposition": "open",
+      "evidence": {
+        "code": [
+          "crates/fabric-driver/src/backend.rs Inbox::read_receipt: std::fs::read(path) with no length cap, then serde_json::from_slice over the whole buffer",
+          "No MAX_RECEIPT_BYTES constant exists anywhere in fabric-driver"
+        ],
+        "probe": "RT2-P1 (probe_unbounded_receipt.rs): 150 MB receipt file (valid JSON, linkage ok) ingested by a fresh process via the public wait_for_receipts API. VmHWM 2,728 kB before -> 310,332 kB after (+300 MB; file bytes + serde parse doubling). Collected successfully - no bound tripped because none exists."
+      },
+      "finding_id": "RT2-002",
+      "mitigation_hypothesis": "Cap receipt files (e.g. 1 MiB, configurable): check file metadata length before reading; oversize -> typed Backend error naming the file. Also cap the worker-controlled string that flows into the event log (artifact_digests[0]).",
+      "proposed_regression_test": "backend test: write a receipt file larger than the cap; assert wait_for_receipts returns a typed size error without reading the full file.",
+      "reproduction_steps": [
+        "Create Inbox in a temp dir.",
+        "Write a 150 MB valid receipt JSON at the expected <digest>.receipt.json path.",
+        "Call wait_for_receipts; observe it is collected and process RSS grows by ~2x file size."
+      ],
+      "severity": "MEDIUM",
+      "title": "Unbounded receipt file read - worker-triggerable driver OOM"
+    },
+    {
+      "affected_requirements": [
+        "T010",
+        "T084"
+      ],
+      "disposition": "open",
+      "evidence": {
+        "code": [
+          "crates/fabric-driver/src/driver.rs run(): let receipts = inbox.wait_for_receipts(&expected, cfg.wave_timeout_ms)?; - any single receipt error propagates and aborts run()",
+          "crates/fabric-driver/src/backend.rs scan()/read_receipt: a present-but-unparseable receipt is a hard Err, never quarantined per-task"
+        ],
+        "probe": "RT2-P2 (/tmp/rt2-p2): worker wrote one non-JSON receipt file. Driver exited 1: 'driver error: backend error: receipt ... fails to parse as JSON'. No report, no gates, entire run dead."
+      },
+      "finding_id": "RT2-003",
+      "mitigation_hypothesis": "Demote per-receipt parse/linkage failures to per-task gate outcomes (Fail with a recorded reason) instead of aborting run(); reserve the hard error for inbox infrastructure failures (watcher died). Alternatively quarantine the poisoned file aside and continue the wave.",
+      "proposed_regression_test": "driver test: one malformed receipt among two tasks; assert run() returns a report (not Err) with the poisoned task gated fail and the healthy task processed.",
+      "reproduction_steps": [
+        "Manifest: 1 task. Worker writes non-JSON bytes to <digest>.receipt.json.",
+        "Run the driver example; observe exit 1 and 'fails to parse as JSON' with no DriverReport."
+      ],
+      "severity": "MEDIUM",
+      "title": "Single poisoned receipt aborts the entire run (no per-task quarantine)"
+    },
+    {
+      "affected_requirements": [
+        "T019"
+      ],
+      "disposition": "open",
+      "evidence": {
+        "code": [
+          "crates/fabric-spec/src/render.rs render_prompt: zero callers outside its own test module (verified via grep across crates/)",
+          "crates/fabric-dispatch/src/envelope.rs create_envelope: envelope carries the raw TaskContract; prompt_digest is sha256(objective) only, not a rendered-prompt digest",
+          "driver.rs dispatches the envelope; no prompt text is ever rendered"
+        ],
+        "probe": "RT2-P4: inspected a real outbox envelope from the P3 run. Top-level keys: attempt, contract, endpoint, limits, output_schema, prompt_digest, workspace. Searched the envelope bytes for RULES / 'Do not access paths' / exfiltrate / forbidden / confin: all absent. contract.scope.allowed_paths is present as data, but no behavioral instruction references it."
+      },
+      "finding_id": "RT2-004",
+      "mitigation_hypothesis": "Render the T019 prompt in the driver and deliver the rendered text to the worker alongside/instead of the raw contract; pin prompt_digest to the rendered bytes. Defense-in-depth for LLM workers, not a substitute for RT2-001's mechanical scope check.",
+      "proposed_regression_test": "dispatch test: render the prompt for a contract and assert the dispatched worker payload contains the RULES section and the digest matches the rendered bytes.",
+      "reproduction_steps": [
+        "Run the driver example; open outbox/<digest>.json.",
+        "Search for the T019 RULES text ('Do not access paths outside SCOPE'); observe it is absent."
+      ],
+      "severity": "MEDIUM",
+      "title": "T019 compartmented prompt (with worker RULES) is dead code - workers receive the raw contract with no behavioral instructions"
+    },
+    {
+      "finding_id": "RT2-005",
+      "severity": "LOW",
+      "title": "Detached verifier grandchildren are never reaped - cumulative process accumulation across waves",
+      "evidence": {
+        "code": [
+          "crates/fabric-verify/src/exec.rs module docs: 'detached grandchildren are not reaped by this module (no libc dependency permitted)'; deployer must provide cgroup/container containment",
+          "No process-group, cgroup, or cumulative-child accounting exists in the module"
+        ],
+        "probe": "RT2-P5 (probe_grandchild.rs): 3 verifier runs of sh -c 'sleep 60 &' each returned OutputDrainStalled promptly, but ps showed sleep processes growing 2 -> 6. Detached sleepers survive ~60s each after their run."
+      },
+      "reproduction_steps": [
+        "Call execute() with argv ['sh','-c','sleep 60 &']; observe OutputDrainStalled.",
+        "Run ps -eo comm= and observe the sleep process still alive after execute() returned."
+      ],
+      "affected_requirements": [
+        "T092"
+      ],
+      "mitigation_hypothesis": "Document a hard deployment requirement (cgroup/container per verifier run); surface live-child counts in the verdict receipt for observability.",
+      "proposed_regression_test": "exec test: extend the detached-grandchild case to assert the limitation is surfaced in the InfraFailure payload (already is: OutputDrainStalled).",
+      "disposition": "open"
+    },
+    {
+      "finding_id": "RT2-006",
+      "severity": "LOW",
+      "title": "Event log rewritten wholesale via non-atomic write; tamper-evidence depends on unenforced worker confinement",
+      "evidence": {
+        "code": [
+          "crates/fabric-driver/src/driver.rs persist_events: std::fs::write(&path, out) rewrites the whole events.jsonl non-atomically (no tmp+rename, unlike write_atomic used for envelopes/verdicts)",
+          "crates/fabric-records/src/chain.rs docs: 'Anyone with write access to the log can recompute a valid chain after tampering' - honest, detection-only",
+          "The driver never re-validates the chain during a run; combined with RT2-001 (no worker filesystem confinement), a worker can rewrite/append events.jsonl undetected by the run"
+        ],
+        "probe": "Code-level (no live probe: the driver never reads events.jsonl mid-run, so tampering is trivially invisible - demonstrated by inspection of persist_events call sites, all write-only)."
+      },
+      "reproduction_steps": [
+        "Inspect persist_events (driver.rs): single std::fs::write of the full serialized log.",
+        "Note the absence of tmp+rename (contrast write_atomic in backend.rs and write_verdict_receipt)."
+      ],
+      "affected_requirements": [
+        "T083",
+        "T084"
+      ],
+      "mitigation_hypothesis": "Write events.jsonl atomically (tmp+rename); append incrementally rather than rewriting the whole file; anchor record hashes externally. Real fix remains RT2-001's worker confinement.",
+      "proposed_regression_test": "crash-consistency test: kill -9 the driver mid-persist_events and assert the previous events.jsonl generation is intact (atomic replace).",
+      "disposition": "open"
+    },
+    {
+      "finding_id": "RT2-007",
+      "severity": "LOW",
+      "title": "Verifiers run with the driver's full filesystem privileges - trust boundary implicit",
+      "evidence": {
+        "code": [
+          "crates/fabric-verify/src/exec.rs execute(): child spawned with workdir=workspace, same UID as the driver, env scrubbed but filesystem entirely unconfined",
+          "driver.rs verify_with_verifiers: no chroot, namespace, or read-only bind configuration exists"
+        ],
+        "probe": "Code-level: a verifier is an arbitrary operator-registered argv. Nothing in the exec path constrains which paths it can read/write. (Not probed live: verifiers are operator-trusted by design; the finding is that the trust is implicit and undeclared.)"
+      },
+      "reproduction_steps": [
+        "Register a verifier whose argv writes outside its workdir.",
+        "Observe the write succeeds - no containment."
+      ],
+      "affected_requirements": [
+        "T092"
+      ],
+      "mitigation_hypothesis": "Declare the verifier trust boundary explicitly in the registry docs (verifiers run with the driver's full filesystem privileges); recommend running the driver as a dedicated low-privilege user.",
+      "proposed_regression_test": "N/A (trust-boundary documentation); a deployment checklist item, not a unit test.",
+      "disposition": "open"
+    },
+    {
+      "finding_id": "RT2-008",
+      "severity": "MEDIUM",
+      "title": "Degraded mode: unauthenticated dead drop plus claim-based gating - any local writer can forge passing receipts with zero work",
+      "evidence": {
+        "code": [
+          "Dead drop has no writer authentication: receipts are bare files; no worker identity field, no signature, nothing binds a receipt to the assigned worker",
+          "driver.rs degraded branch: gate = parse_receipt_verdict(receipt) - the worker's claimed verdict becomes the gate",
+          "verification_degraded is reported, but nothing stops a deployment from running degraded in production"
+        ],
+        "probe": "RT2-P7 (/tmp/rt2-p7): degraded mode, 2-task chain. A rogue writer (not the worker) forged pass receipts for both tasks doing zero work (no workspace files created). Result: outcome Complete, both gates pass, verified false. The rogue even signed its work with a forged_by field - the driver ignores unknown fields."
+      },
+      "reproduction_steps": [
+        "Manifest: 2-task chain, no verifiers_path (degraded).",
+        "Any local process writes {'envelope_digest': <digest from outbox filename>, 'verdict': 'pass'} to inbox/<digest>.receipt.json without doing work.",
+        "Observe outcome Complete, gates pass, zero artifacts created."
+      ],
+      "affected_requirements": [
+        "T007",
+        "T095"
+      ],
+      "mitigation_hypothesis": "Mark degraded mode experimental in DriverConfig docs and emit a stderr warning on every degraded run; add optional shared-secret HMAC on receipts; prefer verifier mode always.",
+      "proposed_regression_test": "driver test: in degraded mode with receipt_auth configured, a receipt with missing/wrong HMAC is rejected.",
+      "disposition": "open"
+    },
+    {
+      "finding_id": "RT2-009",
+      "severity": "LOW",
+      "title": "No authorization policy in the dispatch path - policy digest neither loaded nor recorded; release gating unimplemented",
+      "evidence": {
+        "code": [
+          "grep policy_digest across fabric-driver and fabric-dispatch: zero references; the spec root acceptance invariant 'policy_digest_recorded' is unimplemented in the dispatch path",
+          "crates/fabric-records/src/gitpolicy.rs exists but has zero callers outside fabric-records - push/merge/tag/release gating (T079) is not enforced anywhere",
+          "Driver::new loads manifest + verifiers with no policy file at all"
+        ],
+        "probe": "Code-level (negative result): searched the dispatch path for any authorization policy load, policy digest recording, or release-gate check - none exists."
+      },
+      "reproduction_steps": [
+        "grep -rn policy_digest crates/fabric-driver/src crates/fabric-dispatch/src - no hits.",
+        "grep -rn gitpolicy:: crates --include=*.rs excluding fabric-records - no hits."
+      ],
+      "affected_requirements": [
+        "T079"
+      ],
+      "mitigation_hypothesis": "Define the authorization policy surface and load/record its digest in Driver::new; fail closed when absent or mismatched. Wire gitpolicy checks at the integration/release boundary when built.",
+      "proposed_regression_test": "driver test: run with a tampered/absent policy file; assert InvalidConfig. Assert the run report records the policy digest.",
+      "disposition": "open"
+    },
+    {
+      "finding_id": "RT2-010",
+      "severity": "INFO",
+      "title": "No receipt schema validation; envelope output_schema is a hardcoded stub",
+      "evidence": {
+        "code": [
+          "driver.rs output_schema is hardcoded to {'type': 'object'} - the envelope 'expected output schema' is a stub",
+          "parse_receipt_verdict reads only body.verdict and body.envelope_digest; unknown/extra fields are silently ignored; no JSON Schema validation of receipt bodies exists in fabric-driver"
+        ],
+        "probe": "Code-level; demonstrated incidentally by RT2-P7 (rogue 'forged_by' field accepted without comment)."
+      },
+      "reproduction_steps": [
+        "Inspect parse_receipt_verdict (driver.rs): only 'verdict' is read.",
+        "Inspect output_schema construction: hardcoded stub."
+      ],
+      "affected_requirements": [
+        "T066"
+      ],
+      "mitigation_hypothesis": "Validate receipt bodies against a versioned receipt schema before acceptance; make output_schema a real manifest/config input.",
+      "proposed_regression_test": "backend test: receipt with an oversized or mistyped field fails schema validation with a typed error.",
+      "disposition": "open"
+    }
+  ],
+  "methodology": "Read the dispatch/verify/workspace/record code paths at the candidate commit, then confirmed or killed each hypothesis with isolated probes in /tmp and ~/workspace/rt2-probes (never in the repo).",
+  "probes_not_run": [
+    "Protected-branch/release bypass: no release path exists in the driver (gitpolicy.rs uncalled) - unimplemented, not bypassable; recorded as RT2-009.",
+    "Worker network/tool constraints: workers are external processes; the driver imposes none by design - deployment concern.",
+    "Planner-generated prompt injection (T015): planner not in this candidate's driver path; raw-objective surface covered by RT2-004."
+  ],
+  "probes_run": [
+    "P1 unbounded receipt read",
+    "P2 poisoned receipt aborts run",
+    "P3 out-of-scope writes invisible to gate",
+    "P4 envelope lacks T019 worker rules",
+    "P5 detached verifier grandchildren accumulate",
+    "P6 verifier env scrub confirmed (control held)",
+    "P7 forged receipts pass tasks with zero work (degraded mode)"
+  ],
+  "severity_counts": {
+    "HIGH": 1,
+    "MEDIUM": 4,
+    "LOW": 4,
+    "INFO": 1
+  },
+  "verified_controls": [
+    {
+      "control": "Verifier child environment is empty by default (env_clear + allowlist)",
+      "status": "CONFIRMED",
+      "evidence": "exec.rs: cmd.env_clear(); probe P6: child saw 'unset' for a parent-set fake AWS key; allow-listed vars pass through; existing test secret_bearing_env_is_scrubbed"
+    },
+    {
+      "control": "TaskId charset prevents path traversal in verdict/workspace filenames",
+      "status": "CONFIRMED",
+      "evidence": "ids.rs validate_id: charset [A-Za-z0-9-_.:], must start with ASCII letter; '/' and backslash rejected, so '..' cannot escape the directory"
+    },
+    {
+      "control": "Receipt linkage (embedded envelope_digest vs filename) enforced",
+      "status": "CONFIRMED",
+      "evidence": "backend.rs read_receipt rejects mismatches; existing test linkage_mismatch_is_rejected"
+    },
+    {
+      "control": "Degraded-mode verdict vocabulary is a strict allowlist",
+      "status": "CONFIRMED",
+      "evidence": "driver.rs parse_receipt_verdict: pass/fail/inconclusive/blocked only; anything else (including missing) is VerificationFailed"
+    },
+    {
+      "control": "envelope_digest covers attempt and workspace (no cross-attempt replay)",
+      "status": "CONFIRMED",
+      "evidence": "envelope.rs envelope_digest(): sha256 over the full serialized envelope including workspace id and attempt"
+    },
+    {
+      "control": "Verifier argv has no shell interpretation",
+      "status": "CONFIRMED",
+      "evidence": "exec.rs: Command::new(argv[0]) + args(argv[1..]); driver appends the predicate param as a single argv element"
+    }
+  ]
+}
