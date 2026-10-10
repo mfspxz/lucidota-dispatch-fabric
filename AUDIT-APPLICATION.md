@@ -49,7 +49,7 @@ Enforcement present; no detector-without-consumer found.
 
 ## 8. R-7
 
-All tests are inline unit tests; no integration test directories. `chain.rs` tamper-detection tests are property-style (security invariants); most other unit tests pin behavior (change-detection character). Policy documented: property expectations must never be rewritten to match behavior changes without adversarial sign-off. Explicit per-module labeling deferred to the second sweep.
+All tests are inline unit tests; no integration test directories. `chain.rs` tamper-detection tests are property-style (security invariants) — labeled PROPERTY in the second sweep; most other unit tests pin behavior (change-detection character). Policy documented: property expectations must never be rewritten to match behavior changes without adversarial sign-off.
 
 ## 9. R-8
 
