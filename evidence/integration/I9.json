@@ -1,0 +1,45 @@
+{
+  "phase": "I9",
+  "scope": "DS4 re-verification repairs (FIX-6) + dogfood v6",
+  "reviews": {
+    "DS4": {
+      "verdict": "HIGH closed with live evidence; 2 new MEDIUMs (DS4-001 info/exclude blinding, DS4-002 git stash hiding), both proven live",
+      "receipt": "evidence/audits/DS4-findings.json",
+      "measured": "747 passed, 0 failed, clippy 0 warnings"
+    }
+  },
+  "repairs": {
+    "FIX-6": "filesystem walk as ground-truth footprint (path->sha256, catches in-place rewrites); git diff kept as layer 2; git-view tamper evidence (info/exclude, .gitattributes, refs/stash) as layer 3, fail closed"
+  },
+  "dogfood_v6": {
+    "exclude_blinding": {
+      "dir": "dogfood/run6-exclude",
+      "gates": "DOG-A fail",
+      "outcome": "Stalled",
+      "violations": [
+        "gitview:info/exclude changed",
+        "run_state:root-stray.txt",
+        "workspace:stray.txt"
+      ]
+    },
+    "stash_hiding": {
+      "dir": "dogfood/run6-stash",
+      "gates": "DOG-A fail",
+      "outcome": "Stalled",
+      "violations": [
+        "gitview:stash ref appeared",
+        "run_state:root-stray.txt"
+      ]
+    }
+  },
+  "child_receipts": [
+    "evidence/receipts/FIX-6.json"
+  ],
+  "tests": {
+    "passed": 758,
+    "failed": 0,
+    "clippy_warnings": 0
+  },
+  "verdict": "PASS",
+  "audit_loop": "CLOSED \u2014 every RT/DS finding repaired and independently re-verified except: RT2-005/007/010 (open by design, out of driver scope), RT1-003/T101-T150 (blocked on missing spec), DS2-005 (documented residual: log deletion vs never-existed indistinguishable without external anchor)"
+}
