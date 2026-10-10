@@ -18,3 +18,7 @@ dogfood/run5/.driver-repo/
 dogfood/run5/workspaces/
 dogfood/run5b/.driver-repo/
 dogfood/run5b/workspaces/
+dogfood/run6-exclude/.driver-repo/
+dogfood/run6-exclude/workspaces/
+dogfood/run6-stash/.driver-repo/
+dogfood/run6-stash/workspaces/
