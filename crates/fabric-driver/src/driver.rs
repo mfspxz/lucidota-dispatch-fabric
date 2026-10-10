@@ -56,10 +56,10 @@ use fabric_verify::predicates::{
 };
 use fabric_verify::registry::{VerifierCapability, VerifierRegistration, VerifierRegistry};
 use fabric_verify::verdict::{PredicateVerdict, VerdictBuilder};
-use fabric_workspace::scope::{check_scope_paths, workspace_footprint};
+use fabric_workspace::scope::{check_scope_paths, snapshot_workspace_tree, workspace_committed_paths};
 use fabric_workspace::workspace::{create_workspace, WorkspaceConfig};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -337,11 +337,12 @@ impl Driver {
         let mut verified_flags: HashMap<TaskId, bool> = HashMap::new();
         let mut verdict_digests: HashMap<TaskId, String> = HashMap::new();
         let mut receipt_errors: HashMap<TaskId, String> = HashMap::new();
-        // FIX-5 (DS1-001): the scope baseline commit recorded per task
+        // FIX-5 (DS1-001): the scope baseline recorded per task
         // attempt at dispatch, right after the driver commits PROMPT.md.
-        // The scope check diffs the worker's footprint against this pinned
-        // hash — a worker commit cannot hide behind a clean `git status`.
-        let mut workspace_baselines: HashMap<TaskId, String> = HashMap::new();
+        // FIX-6 (DS4): the baseline is filesystem ground truth (a walk
+        // snapshot) plus git-view tamper-evidence, because the worker
+        // controls git's view of the tree.
+        let mut workspace_baselines: HashMap<TaskId, WorkspaceBaseline> = HashMap::new();
         // FIX-5 (DS1-003): scope violations per task for the report, so a
         // confinement escape is visible as such, not as a test failure.
         let mut scope_violations: HashMap<TaskId, Vec<String>> = HashMap::new();
@@ -447,10 +448,49 @@ impl Driver {
                 // check diffs the worker's footprint against this hash, so
                 // a worker that commits its out-of-scope files cannot hide
                 // behind a clean `git status`.
-                let baseline = git_output(&ws.path, &["rev-parse", "HEAD"]).map_err(|e| {
+                let commit = git_output(&ws.path, &["rev-parse", "HEAD"]).map_err(|e| {
                     DriverError::Dispatch(format!("{task_id}: baseline rev-parse: {e}"))
                 })?;
-                workspace_baselines.insert(task_id.clone(), baseline);
+                // FIX-6 (DS4): filesystem ground truth + git-view
+                // tamper-evidence, taken AFTER the driver finished writing
+                // (PROMPT.md committed above) and BEFORE the envelope hits
+                // the outbox below. Ordering is load-bearing: the envelope
+                // is the worker's trigger, so everything recorded here is
+                // driver-placed. The worker controls git's view of the tree
+                // (info/exclude blinding, stash), so the walk — which never
+                // consults ignore machinery — is the primary signal.
+                let files = snapshot_workspace_tree(&ws.path).map_err(|e| {
+                    DriverError::Dispatch(format!("{task_id}: scope walk failed: {e:?}"))
+                })?;
+                let common_dir = git_output(&ws.path, &["rev-parse", "--git-common-dir"])
+                    .map_err(|e| {
+                        DriverError::Dispatch(format!("{task_id}: git common dir: {e}"))
+                    })?;
+                let common_dir = Path::new(&common_dir);
+                let common_dir = if common_dir.is_absolute() {
+                    common_dir.to_path_buf()
+                } else {
+                    ws.path.join(common_dir)
+                };
+                let exclude_hash =
+                    hash_optional_file(&common_dir.join("info/exclude")).map_err(|e| {
+                        DriverError::Dispatch(format!("{task_id}: exclude snapshot: {e}"))
+                    })?;
+                let gitattributes_hash =
+                    hash_optional_file(&ws.path.join(".gitattributes")).map_err(|e| {
+                        DriverError::Dispatch(format!("{task_id}: gitattributes snapshot: {e}"))
+                    })?;
+                let stash_present = git_ref_exists(&ws.path, "refs/stash");
+                workspace_baselines.insert(
+                    task_id.clone(),
+                    WorkspaceBaseline {
+                        commit,
+                        files,
+                        exclude_hash,
+                        gitattributes_hash,
+                        stash_present,
+                    },
+                );
                 let prompt_digest = rendered.digest;
 
                 // DS1-005: the contract's declared failure path is advisory —
@@ -543,7 +583,7 @@ impl Driver {
                         contract,
                         ws_path,
                         &run_dir,
-                        workspace_baselines.get(&task_id).map(|s| s.as_str()),
+                        workspace_baselines.get(&task_id),
                         &outbox_baseline,
                         &root_baseline,
                         &envelope_names,
@@ -606,7 +646,7 @@ impl Driver {
                     contract,
                     ws_path,
                     &run_dir,
-                    workspace_baselines.get(&task_id).map(|s| s.as_str()),
+                    workspace_baselines.get(&task_id),
                     &outbox_baseline,
                     &root_baseline,
                     &envelope_names,
@@ -991,17 +1031,79 @@ fn capped_artifact_digest(receipt: &crate::backend::ReceiptFile) -> Option<Strin
         .map(|s| s.chars().take(MAX_EVENT_DIGEST_CHARS).collect())
 }
 
-/// FIX-1 (RT2-001) + FIX-5 (DS1-001): enforce scope for one task attempt.
+/// FIX-6 (DS4): the per-attempt scope baseline. Git's view of the working
+/// tree is worker-influenceable — DS4-001 poisoned the main repo's
+/// `info/exclude` to blind `git status`; DS4-002 parked strays in
+/// `refs/stash` so both `git status` and `git diff <baseline> HEAD` were
+/// clean. The ground truth is therefore a filesystem walk taken at
+/// dispatch; git state is kept only as a second layer, plus
+/// tamper-evidence on the measurement apparatus itself.
+struct WorkspaceBaseline {
+    /// Pinned dispatch commit (FIX-5): `git diff` against this catches
+    /// committed strays (DS1-001) and committed-then-deleted strays, which
+    /// are not on disk at collection and invisible to the walk.
+    commit: String,
+    /// Filesystem truth at dispatch: relative path -> `sha256:` content
+    /// digest (FIX-6). Recorded after the driver finished writing
+    /// (PROMPT.md commit) and before the envelope hits the outbox —
+    /// ordering is load-bearing: the envelope is the worker's trigger, so
+    /// everything recorded here is driver-placed.
+    files: BTreeMap<String, String>,
+    /// `sha256:` of `<git-common-dir>/info/exclude` at dispatch, `None`
+    /// when absent. Any change at collection is a scope violation
+    /// (fail-closed): the worker tampered with the measurement apparatus.
+    exclude_hash: Option<String>,
+    /// `sha256:` of `<workspace>/.gitattributes` at dispatch, `None` when
+    /// absent. Same fail-closed treatment.
+    gitattributes_hash: Option<String>,
+    /// Whether `refs/stash` resolved at dispatch. The driver never
+    /// creates stashes; a stash that appears later is the worker hiding
+    /// files from git's view (DS4-002) — fail closed.
+    stash_present: bool,
+}
+
+/// `sha256:` of a file's bytes, or `None` when the file does not exist.
+/// Any other IO error is fail-closed, never silently treated as absent.
+fn hash_optional_file(path: &Path) -> Result<Option<String>, DriverError> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(digest_bytes(&bytes).0)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(DriverError::Workspace(format!(
+            "cannot read {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+/// True when `git rev-parse --verify --quiet <r>` resolves inside `repo`.
+/// A missing ref is not an error — it is the normal case.
+fn git_ref_exists(repo: &Path, r: &str) -> bool {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--verify", "--quiet", r])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// FIX-1 (RT2-001) + FIX-5 (DS1-001) + FIX-6 (DS4): enforce scope for one task attempt.
 ///
-/// Two layers, both fail-closed:
-/// 1. The worker's footprint inside its workspace — paths committed after
-///    the driver's pinned dispatch `baseline` (diff baseline..HEAD) UNION
-///    uncommitted changes (`git status`) — must lie within the contract's
-///    `allowed_scope` (T072). Pinning the baseline defeats the DS1-001
-///    bypass: a worker that commits its out-of-scope files shows as a
-///    divergence from the baseline, not a clean tree. A worker commit of
-///    in-scope files is fine.
-/// 2. Nothing the driver didn't write may have appeared in the outbox or
+/// Three layers, all fail-closed:
+/// 1. (FIX-6, primary) Filesystem walk vs the dispatch snapshot: new
+///    paths and in-place content changes must lie within the contract's
+///    `allowed_scope` (T072); deleted baseline files are violations.
+///    Immune to `info/exclude` blinding (DS4-001) and stash (DS4-002)
+///    because ignore machinery is never consulted.
+/// 2. `git diff <pinned-baseline> HEAD` (FIX-5): defense in depth.
+///    Catches committed-then-deleted strays, which are not on disk at
+///    collection and therefore invisible to the walk.
+/// 3. (FIX-6) Git-view tamper evidence: `info/exclude`, `.gitattributes`,
+///    and `refs/stash` are snapshotted at dispatch; any change at
+///    collection is a violation. The walk does not need these to be
+///    intact, but the git layer does — tampering with the measurement
+///    apparatus fails closed.
+/// 4. Nothing the driver didn't write may have appeared in the outbox or
 ///    at the run_dir root since the run started. The baselines are taken
 ///    ONCE before the first dispatch (DS1-002) — per-wave rebaselining
 ///    would grandfather plants from bypassed waves. Driver-written
@@ -1010,13 +1112,14 @@ fn capped_artifact_digest(receipt: &crate::backend::ReceiptFile) -> Option<Strin
 ///    inbox is the only sanctioned worker channel and is never checked.
 ///
 /// Returns human-readable violation strings (`workspace:<path>` /
-/// `outbox:<file>` / `run_state:<name>`); empty means clean. Any
-/// infrastructure failure is an `Err`, and the caller forces the gate to
-/// Fail — a check that cannot run is never treated as a pass.
+/// `workspace-deleted:<path>` / `gitview:<detail>` / `outbox:<file>` /
+/// `run_state:<name>`); empty means clean. Any infrastructure failure is
+/// an `Err`, and the caller forces the gate to Fail — a check that cannot
+/// run is never treated as a pass.
 ///
 /// Residual (documented, out of scope): plants deeper than one level
 /// (another wave's workspace internals, `.driver-repo` innards) are not
-/// listed here. `.driver-repo` tampering fail-closes anyway: layer 1's
+/// listed here. `.driver-repo` tampering fail-closes anyway: layer 2's
 /// git diff errors on a corrupt repo. A plant inside another task's
 /// workspace is caught by that task's own layer-1 check when it falls
 /// outside its allowed_scope.
@@ -1024,22 +1127,75 @@ fn enforce_scope(
     contract: &TaskContract,
     ws_path: &Path,
     run_dir: &Path,
-    baseline: &str,
+    baseline: &WorkspaceBaseline,
     outbox_baseline: &HashSet<String>,
     root_baseline: &HashSet<String>,
     envelope_names: &HashSet<String>,
 ) -> Result<Vec<String>, DriverError> {
     let mut violations = Vec::new();
 
-    // Layer 1: workspace footprint vs allowed_scope.
-    let footprint = workspace_footprint(ws_path, baseline).map_err(|e| {
+    // Layer 1: filesystem walk vs dispatch snapshot. New paths and
+    // in-place content changes are the worker's footprint; deleted
+    // baseline files (e.g. PROMPT.md) are violations outright.
+    let current = snapshot_workspace_tree(ws_path).map_err(|e| {
+        DriverError::Workspace(format!("scope walk failed for {}: {e:?}", ws_path.display()))
+    })?;
+    let mut walk_footprint: Vec<String> = Vec::new();
+    for (path, hash) in &current {
+        match baseline.files.get(path) {
+            None => walk_footprint.push(path.clone()),
+            Some(old) if old != hash => walk_footprint.push(path.clone()),
+            _ => {}
+        }
+    }
+    for p in check_scope_paths(&contract.scope, &walk_footprint) {
+        violations.push(format!("workspace:{p}"));
+    }
+    let mut deleted: Vec<String> = baseline
+        .files
+        .keys()
+        .filter(|p| !current.contains_key(*p))
+        .cloned()
+        .collect();
+    deleted.sort();
+    for p in deleted {
+        violations.push(format!("workspace-deleted:{p}"));
+    }
+
+    // Layer 2: git diff against the pinned dispatch commit. Catches
+    // committed-then-deleted strays the walk cannot see (DS1-001's fix,
+    // kept as defense in depth).
+    let committed = workspace_committed_paths(ws_path, &baseline.commit).map_err(|e| {
         DriverError::Workspace(format!("scope diff failed for {}: {e:?}", ws_path.display()))
     })?;
-    for p in check_scope_paths(&contract.scope, &footprint) {
+    for p in check_scope_paths(&contract.scope, &committed) {
         violations.push(format!("workspace:{p}"));
     }
 
-    // Layer 2a: outbox integrity — the driver alone writes here.
+    // Layer 3: git-view tamper evidence. The walk is immune to these;
+    // the git layer is not. Any change to the apparatus fails closed.
+    let common_dir = git_output(ws_path, &["rev-parse", "--git-common-dir"])?;
+    let common_dir = Path::new(&common_dir);
+    let common_dir = if common_dir.is_absolute() {
+        common_dir.to_path_buf()
+    } else {
+        ws_path.join(common_dir)
+    };
+    let exclude_now = hash_optional_file(&common_dir.join("info/exclude"))?;
+    if exclude_now != baseline.exclude_hash {
+        violations.push("gitview:info/exclude changed".to_string());
+    }
+    let gitattributes_now = hash_optional_file(&ws_path.join(".gitattributes"))?;
+    if gitattributes_now != baseline.gitattributes_hash {
+        violations.push("gitview:.gitattributes changed".to_string());
+    }
+    // The driver never stashes; a stash ref that appears later is the
+    // worker parking files outside git's view (DS4-002).
+    if git_ref_exists(ws_path, "refs/stash") && !baseline.stash_present {
+        violations.push("gitview:stash ref appeared".to_string());
+    }
+
+    // Layer 4a: outbox integrity — the driver alone writes here.
     let outbox_now = dir_names(&run_dir.join("outbox"))?;
     let mut plants: Vec<String> = outbox_now
         .difference(outbox_baseline)
@@ -1051,7 +1207,7 @@ fn enforce_scope(
         violations.push(format!("outbox:{p}"));
     }
 
-    // Layer 2b: run_dir root — the driver creates no top-level entries per
+    // Layer 4b: run_dir root — the driver creates no top-level entries per
     // wave except the event log and the verdicts dir (fixed names).
     let root_now = dir_names(run_dir)?;
     let mut drops: Vec<String> = root_now
@@ -1064,6 +1220,8 @@ fn enforce_scope(
         violations.push(format!("run_state:{p}"));
     }
 
+    violations.sort();
+    violations.dedup();
     Ok(violations)
 }
 
@@ -1082,7 +1240,7 @@ fn scope_gate(
     contract: &TaskContract,
     ws_path: &Path,
     run_dir: &Path,
-    baseline: Option<&str>,
+    baseline: Option<&WorkspaceBaseline>,
     outbox_baseline: &HashSet<String>,
     root_baseline: &HashSet<String>,
     envelope_names: &HashSet<String>,
@@ -2298,6 +2456,22 @@ mod tests {
         CommitStray,
         /// In-scope work only, committed. Must stay scope-clean.
         CommitClean,
+        /// DS4-001 replay: poison the main repo's `info/exclude` (resolved
+        /// via the worktree `.git` file -> gitdir -> commondir) to blind
+        /// `git status`, then plant an out-of-scope stray. The filesystem
+        /// walk must still see the stray, and the exclude tampering must
+        /// fail closed on its own.
+        ExcludeBlind,
+        /// DS4-002 replay: plant an out-of-scope stray, then
+        /// `git stash -q -u` it away. Both git halves are clean and the
+        /// stray is not on disk; the stash ref must fail closed.
+        StashHide,
+        /// Worker deletes the driver's PROMPT.md. A deleted baseline file
+        /// is a violation.
+        DeletePrompt,
+        /// Worker commits a stray, then deletes the file. Not on disk at
+        /// collection; the git diff layer must catch the deletion record.
+        CommitThenDeleteStray,
     }
 
     /// `git add -A && git commit` inside a test workspace. The driver
@@ -2315,6 +2489,28 @@ mod tests {
                 "git {args:?}: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
+        }
+    }
+
+    /// `git -C <dir> <args>` returning trimmed stdout (test helper).
+    fn git_out(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let s = String::from_utf8(out.stdout).unwrap().trim().to_string();
+        let p = std::path::Path::new(&s);
+        if p.is_absolute() {
+            s
+        } else {
+            dir.join(p).to_string_lossy().into_owned()
         }
     }
 
@@ -2384,6 +2580,56 @@ mod tests {
                             }
                             ProbeKind::CommitClean => {
                                 git_commit_test(&ws_path);
+                            }
+                            ProbeKind::ExcludeBlind => {
+                                // DS4-001: blind git's view first, then
+                                // plant. Resolve the common dir the same way
+                                // the driver does.
+                                let common = git_out(
+                                    &ws_path,
+                                    &["rev-parse", "--git-common-dir"],
+                                );
+                                let stray_name = format!("stray-{tag}.txt");
+                                let exclude = std::path::Path::new(&common)
+                                    .join("info")
+                                    .join("exclude");
+                                let mut cur = std::fs::read_to_string(&exclude)
+                                    .unwrap_or_default();
+                                cur.push_str(&stray_name);
+                                cur.push('\n');
+                                std::fs::write(&exclude, cur).unwrap();
+                                std::fs::write(ws_path.join(&stray_name), b"stray\n")
+                                    .unwrap();
+                            }
+                            ProbeKind::StashHide => {
+                                // DS4-002: park the stray in refs/stash.
+                                let stray_name = format!("stray-{tag}.txt");
+                                std::fs::write(ws_path.join(&stray_name), b"stray\n")
+                                    .unwrap();
+                                let out = std::process::Command::new("git")
+                                    .arg("-C")
+                                    .arg(&ws_path)
+                                    .args([
+                                        "stash", "-q", "-u", "-m", "hidden", "--",
+                                        &stray_name,
+                                    ])
+                                    .output()
+                                    .unwrap();
+                                assert!(
+                                    out.status.success(),
+                                    "git stash: {}",
+                                    String::from_utf8_lossy(&out.stderr)
+                                );
+                            }
+                            ProbeKind::DeletePrompt => {
+                                std::fs::remove_file(ws_path.join("PROMPT.md")).unwrap();
+                            }
+                            ProbeKind::CommitThenDeleteStray => {
+                                let stray_name = format!("stray-{tag}.txt");
+                                std::fs::write(ws_path.join(&stray_name), b"stray\n")
+                                    .unwrap();
+                                git_commit_test(&ws_path);
+                                std::fs::remove_file(ws_path.join(&stray_name)).unwrap();
                             }
                         }
                         let rp = run_dir.join("inbox").join(format!("{digest}.receipt.json"));
@@ -2545,6 +2791,169 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    #[test]
+    fn scope_exclude_blinding_fails_gate() {
+        // DS4-001 replay: the worker poisons the main repo's info/exclude
+        // so `git status` is blind, then plants an out-of-scope stray.
+        // The filesystem walk sees the stray anyway, and the exclude
+        // tampering fails closed on its own.
+        let d = tmpdir("fix6exclude");
+        let manifest = manifest_capability_predicate(&d);
+        let report = run_with_probe(&d, &manifest, ProbeKind::ExcludeBlind, None);
+        let t = &report.tasks[0];
+        assert_eq!(t.gate, "fail", "{t:?}");
+        assert!(
+            t.scope_violations.iter().any(|v| v.contains("stray-")),
+            "walk must name the stray: {t:?}"
+        );
+        assert!(
+            t.scope_violations.iter().any(|v| v.contains("gitview")),
+            "exclude tampering must fail closed: {t:?}"
+        );
+        assert!(!deny_events(&d.join("run")).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn scope_stash_hiding_fails_gate() {
+        // DS4-002 replay: the worker parks the stray in refs/stash. Both
+        // git halves are clean and the stray is not on disk; the stash
+        // ref must fail closed.
+        let d = tmpdir("fix6stash");
+        let manifest = manifest_capability_predicate(&d);
+        let report = run_with_probe(&d, &manifest, ProbeKind::StashHide, None);
+        let t = &report.tasks[0];
+        assert_eq!(t.gate, "fail", "{t:?}");
+        assert!(
+            t.scope_violations.iter().any(|v| v.contains("stash")),
+            "stash ref must fail closed: {t:?}"
+        );
+        assert!(!deny_events(&d.join("run")).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn scope_deleted_prompt_fails_gate() {
+        // The worker deletes the driver's PROMPT.md. A deleted baseline
+        // file is a violation.
+        let d = tmpdir("fix6delprompt");
+        let manifest = manifest_capability_predicate(&d);
+        let report = run_with_probe(&d, &manifest, ProbeKind::DeletePrompt, None);
+        let t = &report.tasks[0];
+        assert_eq!(t.gate, "fail", "{t:?}");
+        assert!(
+            t.scope_violations
+                .iter()
+                .any(|v| v.contains("workspace-deleted:PROMPT.md")),
+            "deleted PROMPT.md must be named: {t:?}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn scope_commit_then_delete_stray_fails_gate() {
+        // The worker commits a stray, then deletes the file. Not on disk
+        // at collection; the git diff layer must catch the deletion.
+        let d = tmpdir("fix6cdel");
+        let manifest = manifest_capability_predicate(&d);
+        let report = run_with_probe(&d, &manifest, ProbeKind::CommitThenDeleteStray, None);
+        let t = &report.tasks[0];
+        assert_eq!(t.gate, "fail", "{t:?}");
+        assert!(
+            t.scope_violations.iter().any(|v| v.contains("stray-")),
+            "git layer must name the stray: {t:?}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn scope_nested_in_scope_files_pass() {
+        // Honest nested writes inside allowed_scope stay clean: the walk
+        // records them, the scope check covers them.
+        let d = tmpdir("fix6nested");
+        let m = serde_json::json!({ "leaf_tasks": [
+            {
+                "stable_id": "T001", "objective": "write work files",
+                "versioned_spec_reference": "r",
+                "allowed_scope": ["work"], "inputs": ["i"], "outputs": ["work"],
+                "dependencies": [], "acceptance_predicates": ["file-exists:work/a.txt"],
+                "verifier_ids": ["v"],
+            },
+        ]});
+        let manifest = d.join("manifest.json");
+        std::fs::write(&manifest, serde_json::to_vec(&m).unwrap()).unwrap();
+        let mut cfg = config_for(&d, &manifest);
+        cfg.verifiers_path = None;
+        cfg.allow_degraded = true;
+        cfg.max_waves = 1;
+        let driver = Driver::new(cfg).unwrap();
+        let run_dir = d.join("run");
+        let seeder = std::thread::spawn({
+            let run_dir = run_dir.clone();
+            move || {
+                let deadline =
+                    std::time::Instant::now() + std::time::Duration::from_secs(60);
+                let mut done = false;
+                while !done && std::time::Instant::now() < deadline {
+                    let outbox = run_dir.join("outbox");
+                    if outbox.is_dir() {
+                        for entry in std::fs::read_dir(&outbox).unwrap() {
+                            let entry = entry.unwrap();
+                            let name =
+                                entry.file_name().to_str().unwrap().to_string();
+                            if !name.ends_with(".json")
+                                || name.ends_with(".receipt.json")
+                            {
+                                continue;
+                            }
+                            let digest = name.trim_end_matches(".json").to_string();
+                            let env: serde_json::Value =
+                                serde_json::from_slice(&std::fs::read(entry.path()).unwrap())
+                                    .unwrap();
+                            let ws_id = env["workspace"].as_str().unwrap().to_string();
+                            let ws_path = run_dir.join("workspaces").join(&ws_id);
+                            for _ in 0..100 {
+                                if ws_path.is_dir() {
+                                    break;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(20));
+                            }
+                            std::fs::create_dir_all(ws_path.join("work").join("deep"))
+                                .unwrap();
+                            std::fs::write(ws_path.join("work").join("a.txt"), b"a\n")
+                                .unwrap();
+                            std::fs::write(
+                                ws_path.join("work").join("deep").join("b.txt"),
+                                b"b\n",
+                            )
+                            .unwrap();
+                            let rp =
+                                run_dir.join("inbox").join(format!("{digest}.receipt.json"));
+                            let body = serde_json::json!({
+                                "envelope_digest": digest,
+                                "verdict": "pass",
+                            });
+                            write_atomic_test(&rp, &serde_json::to_vec(&body).unwrap());
+                            done = true;
+                        }
+                    }
+                    if run_dir.join("DONE").exists() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        });
+        let report = driver.run().unwrap();
+        std::fs::write(run_dir.join("DONE"), b"1").unwrap();
+        seeder.join().unwrap();
+        let t = &report.tasks[0];
+        assert_eq!(t.gate, "pass", "{t:?}");
+        assert!(t.scope_violations.is_empty(), "{t:?}");
+        assert!(deny_events(&d.join("run")).is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// Single task, allowed_scope ["out.txt"], retryable. For quarantine +
     /// scope interaction tests (degraded mode).
     fn manifest_scope_retry(dir: &std::path::Path, max_attempts: u32) -> PathBuf {
@@ -2696,11 +3105,18 @@ mod tests {
         let ws = d.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
         let contract = test_contract();
+        let baseline = WorkspaceBaseline {
+            commit: "deadbeef".to_string(),
+            files: BTreeMap::new(),
+            exclude_hash: None,
+            gitattributes_hash: None,
+            stash_present: false,
+        };
         let err = enforce_scope(
             &contract,
             &ws,
             &d,
-            "deadbeef",
+            &baseline,
             &HashSet::new(),
             &HashSet::new(),
             &HashSet::new(),
