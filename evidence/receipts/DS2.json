@@ -1,0 +1,45 @@
+{
+  "artifact_digests": [
+    "sha256:cd7682319fb70ae3e9b84f531325f8bca09c875443ef2ad9e7d58dfa46258a38"
+  ],
+  "attempt": 1,
+  "candidate": "f629017729c02bc790c7bffd3e6ac08913d690ce",
+  "candidate_tag": "candidate/ds-review-1",
+  "commands": [
+    "cargo test --offline --workspace",
+    "cargo clippy --offline --workspace --all-targets",
+    "live adversarial probes P-A..P-F in /tmp/ds2-probe against target/debug/examples/run at candidate"
+  ],
+  "deviation": "Spec's 'DeepSeek passes' replaced by independent agent review (DeepSeek chat model unusable: leaks chain-of-thought). Reviewer built nothing under review.",
+  "exit_codes": [
+    0,
+    0
+  ],
+  "findings": {
+    "new_HIGH": 1,
+    "new_INFO": 2,
+    "new_LOW": 2,
+    "rt2_confirmed_fixed": [
+      1,
+      2,
+      3,
+      4,
+      6,
+      8
+    ],
+    "rt2_still_open": [
+      5,
+      7,
+      9,
+      10
+    ],
+    "rt2_still_open_partial": [
+      1,
+      9
+    ]
+  },
+  "notes": "DS2 security review. HEADLINE: DS2-001 HIGH \u2014 git-commit laundering defeats FIX-1 layer 1 (worker commits escape files -> git status clean -> gate pass, zero Deny events; proven live). RT2-001 layer 2 confirmed fixed by live replay. All other FIX repairs confirmed with evidence except noted residuals. Read-only review; no tracked files modified.",
+  "provider": "direct",
+  "task_id": "DS2",
+  "verdict": "PASS"
+}

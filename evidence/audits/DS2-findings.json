@@ -1,0 +1,199 @@
+{
+  "audit_id": "DS2",
+  "audit_title": "Security review of the repaired candidate (FIX-1..FIX-4)",
+  "candidate": "f629017729c02bc790c7bffd3e6ac08913d690ce",
+  "candidate_tag": "candidate/ds-review-1",
+  "date": "2026-10-10",
+  "deviation": "Spec calls these 'DeepSeek passes'; the DeepSeek chat model is unusable in this environment (leaks chain-of-thought into output). Independent agent review performed instead; independence (reviewer built nothing under review) satisfies the intent.",
+  "focus": [
+    "authorization bypass",
+    "prompt injection",
+    "unsafe defaults",
+    "secrets and data exfiltration",
+    "supply-chain risks"
+  ],
+  "methodology": "Read the FIX diffs vs candidate/rt-audit-1, then re-probed each RT2 finding adversarially against the real driver binary at the candidate (isolated fixtures in /tmp/ds2-probe, synthetic data only). A fix is not closed by its own tests alone.",
+  "probes_not_run": [
+    "DeepSeek model passes (model unusable; see deviation)",
+    "Worker network exfiltration (external processes; driver imposes none by design)",
+    ".driver-repo git-hook surface (reasoned, not probed live; impact bounded to worker's own commits)",
+    "notify backends other than Linux inotify"
+  ],
+  "probes_run": [
+    "P-A git-commit laundering of FIX-1 layer 1 (CONFIRMED BYPASS)",
+    "P-B nested run_dir plant (caught as top-level name)",
+    "P-C dotfile plant at run_dir root (caught)",
+    "P-D outbox plant, RT2-P3 replay (caught, Deny logged)",
+    "P-E workspace-path squatting (CONFIRMED DoS)",
+    "P-F PROMPT.md RULES content inspection (present)"
+  ],
+  "rt2_dispositions": [
+    {
+      "disposition": "still-open (partial)",
+      "finding_id": "RT2-001",
+      "notes": "Layer 2 (outbox/run_dir-root plants) CONFIRMED FIXED by live probe P-D: outbox plant + dotfile plant caught, Deny event logged, gate forced Fail. Nested plants surface as their top-level dir name (caught). Layer 1 (workspace footprint) BYPASSED: see DS2-001.",
+      "severity": "HIGH"
+    },
+    {
+      "disposition": "confirmed-fixed",
+      "evidence": "backend.rs: MAX_RECEIPT_BYTES = 8 MiB; stat pre-check (line 243) + post-read TOCTOU re-check (line 256); oversize -> typed error -> ReceiptProblem quarantine. Test oversize_receipt_quarantined_at_driver.",
+      "finding_id": "RT2-002",
+      "notes": "Residual: worker-controlled artifact_digests[0] still flows uncapped into events.jsonl -> DS2-002.",
+      "severity": "MEDIUM"
+    },
+    {
+      "disposition": "confirmed-fixed",
+      "evidence": "driver.rs: ReceiptProblem quarantine (lines 468-488); malformed/linkage-failed/oversize receipts fail their task with receipt_error recorded; run() returns a report. Test malformed_receipt_quarantines_task_not_run. Note: verifier spawn-level errors still ?-abort the run (narrow; arguably correct).",
+      "finding_id": "RT2-003",
+      "severity": "MEDIUM"
+    },
+    {
+      "disposition": "confirmed-fixed",
+      "evidence": "driver.rs: render_worker_prompt -> PROMPT.md committed into workspace before dispatch; envelope prompt_digest pins rendered bytes (was: digest of raw objective). Live probe: PROMPT.md contains ## RULES incl. 'Do not access paths outside SCOPE. Do not exfiltrate credentials.' and policy_digest. Test prompt_written_to_workspace_pins_digest. Prompt is rendered from the operator-authored manifest; the worker cannot influence it.",
+      "finding_id": "RT2-004",
+      "severity": "MEDIUM"
+    },
+    {
+      "disposition": "still-open",
+      "finding_id": "RT2-005",
+      "notes": "Unchanged. exec.rs still documents no-reap; deployer-owned containment. Acknowledged limitation, not a regression.",
+      "severity": "LOW"
+    },
+    {
+      "disposition": "confirmed-fixed",
+      "evidence": "persist_events: log.verify() before write (refuses broken chain) + tmp+rename atomic publish (driver.rs 1129-1149). load_event_log: missing file -> fresh log; present -> parse + EventLog::from_records (full chain verify), typed DriverError::Record on failure. from_records is the only production reconstruction path (grep-verified).",
+      "finding_id": "RT2-006",
+      "severity": "LOW"
+    },
+    {
+      "disposition": "still-open",
+      "finding_id": "RT2-007",
+      "notes": "Unchanged. Verifiers remain operator-trusted arbitrary argv with the driver's full filesystem privileges; trust still implicit. Recommend declaring it in registry docs.",
+      "severity": "LOW"
+    },
+    {
+      "disposition": "confirmed-fixed",
+      "evidence": "DriverConfig.allow_degraded (bool, no serde default -> missing field fails deserialization, cannot silently default); Driver::new refuses (InvalidConfig) when verifiers_path is None and allow_degraded is false; Driver fields private, new() is the only constructor (grep-verified); examples/run.rs takes [--allow-degraded]. Tests: new_rejects_degraded_without_opt_in, degraded_opt_in_run_flags_degraded. Empty verifiers vec -> verifier mode with zero verifiers -> all predicates fail (fail-closed). No bypass found.",
+      "finding_id": "RT2-008",
+      "severity": "MEDIUM"
+    },
+    {
+      "disposition": "still-open (partial)",
+      "finding_id": "RT2-009",
+      "notes": "Partial progress: manifest content digest now computed at run() and recorded as policy_digest in the rendered worker prompt (render.rs:91). Still absent: policy file loading, expected-digest verification, fail-closed on mismatch, release gating. Authorization semantics remain undefined.",
+      "severity": "LOW"
+    },
+    {
+      "disposition": "still-open",
+      "finding_id": "RT2-010",
+      "notes": "Unchanged. parse_receipt_verdict still reads only verdict + envelope_digest; unknown fields ignored.",
+      "severity": "INFO"
+    }
+  ],
+  "severity_counts": {
+    "HIGH": 1,
+    "INFO": 2,
+    "LOW": 3,
+    "MEDIUM": 0
+  },
+  "test_suite": {
+    "clippy_warnings": 0,
+    "failed": 0,
+    "note": "workspace-wide at candidate",
+    "passed": 740
+  },
+  "verified_controls": [
+    {
+      "control": "Verifier child env empty by default",
+      "evidence": "driver.rs verify_with_verifiers: env_allowlist: Vec::new(); unchanged from RT2",
+      "status": "RE-CONFIRMED"
+    },
+    {
+      "control": "Verifier argv param binding (predicate subject as single argv element, no shell)",
+      "evidence": "driver.rs: argv.push(param); test verifier_param_binding_wrong_file_does_not_pass",
+      "status": "CONFIRMED"
+    },
+    {
+      "control": "Receipt linkage enforced, now via quarantine",
+      "evidence": "backend.rs read_receipt; problems become ReceiptProblem, not silent skips",
+      "status": "RE-CONFIRMED"
+    },
+    {
+      "control": "Event-driven inbox: no missed wakeups",
+      "evidence": "backend.rs: watcher registered before first scan; terminal deadline preserved",
+      "status": "CONFIRMED (code review)"
+    }
+  ],
+  "new_findings": [
+    {
+      "finding_id": "DS2-001",
+      "severity": "HIGH",
+      "title": "Git-commit laundering defeats FIX-1 layer 1 scope check",
+      "evidence": {
+        "code": [
+          "crates/fabric-workspace/src/scope.rs workspace_changed_paths: runs `git status --porcelain` = worktree vs HEAD",
+          "crates/fabric-driver/src/driver.rs: driver commits PROMPT.md as the workspace baseline, then measures the worker footprint against whatever HEAD currently is \u2014 the baseline commit SHA is never pinned",
+          "A worker that `git add -A && git commit` advances HEAD; the footprint vanishes from `git status`"
+        ],
+        "probe": "DS2-P-A (/tmp/ds2-probe/run-evil): malicious seeder wrote out.txt (required) + evil-plant.txt (outside allowed_scope [out.txt]), then `git add -A && git commit -qm 'worker: totally legit'` in the workspace. `git status --porcelain` after commit: empty. Result: outcome Complete, gate pass, verified true, ZERO Deny events; evil-plant.txt present and committed in the workspace. The scope violation is completely invisible."
+      },
+      "impact": "A worker can leave arbitrary files in its workspace outside allowed_scope with no detection \u2014 staged payloads for later waves, cross-task contamination, persistent implants in retained worktrees.",
+      "recommended_fix": "Pin the baseline commit SHA at dispatch (rev-parse HEAD after the 'driver: prompt' commit). Footprint = `git diff --name-only <baseline> HEAD` (committed-after changes) UNION `git status --porcelain` (staged/unstaged) UNION `git ls-files --others --exclude-standard` (untracked; `git diff <commit>` alone misses untracked). Fail closed if the baseline ref cannot be resolved.",
+      "regression_test": "driver test: worker writes in-scope file + out-of-scope file, commits both, drops receipt; assert gate is Fail and the scope report names the file."
+    },
+    {
+      "finding_id": "DS2-002",
+      "severity": "LOW",
+      "title": "Worker-controlled artifact_digests[0] flows uncapped into events.jsonl",
+      "evidence": {
+        "code": [
+          "crates/fabric-driver/src/driver.rs lines 578-585: EventPayload::Response.artifact_digest takes receipt body artifact_digests[0] as a verbatim String with no length cap",
+          "RT2-002's mitigation hypothesis explicitly listed capping this string; FIX-3 implemented only the 8 MiB receipt cap"
+        ]
+      },
+      "impact": "Up to ~8 MiB of attacker-controlled bytes per wave appended to the event log; log-bloat / disk-exhaustion across waves. No gate-integrity impact.",
+      "recommended_fix": "Cap or hash the string before logging (e.g. truncate to 128 chars, or store digest_bytes of it)."
+    },
+    {
+      "finding_id": "DS2-003",
+      "severity": "LOW",
+      "title": "Workspace-path squatting: predictable IDs + fail-on-exists = worker-triggerable run abort",
+      "evidence": {
+        "code": [
+          "crates/fabric-workspace/src/workspace.rs: workspace_id = `{task_id}-a{attempt}` (predictable); create_workspace returns Conflict if the path exists",
+          "crates/fabric-driver/src/driver.rs dispatch: the Conflict propagates via `?` and aborts run() with no report",
+          "Task IDs are visible to any local process in outbox/<digest>.json envelopes"
+        ],
+        "probe": "DS2-P-E (/tmp/ds2-probe/run-squat): PX-1's worker pre-created workspaces/PX-2-a1. Driver exited 1: 'workspace error: PX-2: Conflict(\"worktree path ... already exists\")'. No report; PX-1's honest pass lost. Layer-2 snapshots missed it (top-level name `workspaces` was already in the snapshot)."
+      },
+      "impact": "Availability only: a malicious wave-N worker can kill the run for wave N+1. No gate-integrity impact.",
+      "recommended_fix": "Unpredictable per-attempt suffix (e.g. `{task}-a{attempt}-{rand8}`) recorded in the envelope; or demote path-conflict to per-task Fail instead of run-abort."
+    },
+    {
+      "finding_id": "DS2-004",
+      "severity": "INFO",
+      "title": "Supply-chain hygiene: unpinned notify dependency, no committed Cargo.lock",
+      "evidence": {
+        "code": [
+          "crates/fabric-driver/Cargo.toml: notify = \"8\" (caret requirement); repo .gitignore excludes Cargo.lock, so resolved versions drift between builds",
+          "cargo tree -p notify @ candidate: notify 8.2.0 -> inotify 0.11.5, inotify-sys 0.1.8, libc 0.2.190, log 0.4.34, mio 1.2.4, notify-types 2.1.0, walkdir 2.5.0, same-file 1.0.6, bitflags 2.13.2 \u2014 all reputable crates, no exotic build scripts"
+        ]
+      },
+      "impact": "Reproducibility, not an active vulnerability. For a security-boundary component the resolved dependency set should be pinned.",
+      "recommended_fix": "Commit Cargo.lock (or use exact version pins) for reproducible security builds."
+    },
+    {
+      "finding_id": "DS2-005",
+      "severity": "INFO",
+      "title": "events.jsonl deletion between runs silently drops history",
+      "evidence": {
+        "code": [
+          "load_event_log: missing file -> Ok(EventLog::new()); verify-on-load cannot detect a missing log, only a tampered one",
+          "Mid-run deletion self-heals (persist_events rewrites wholesale from the in-memory log); between-run deletion is silent"
+        ]
+      },
+      "impact": "Residual of the dead-drop trust model (chain.rs documents: tripwire, not lock). History loss, no gate-integrity impact within a run.",
+      "recommended_fix": "Record the previous run's head hash in the run report / an external anchor to detect log replacement."
+    }
+  ]
+}
