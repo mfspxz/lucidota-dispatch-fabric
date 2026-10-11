@@ -161,7 +161,7 @@ impl FabricDispatch {
     }
 }
 
-pub fn fx_manifest() -> OrganelleManifest {
+pub fn fe_manifest() -> OrganelleManifest {
     let mut m = base_manifest(
         "fabric-dispatch",
         "fe",
@@ -172,9 +172,9 @@ pub fn fx_manifest() -> OrganelleManifest {
             contract("envelope_digest", "Content digest of a dispatch envelope",
                 serde_json::json!({"type":"object","required":["envelope"],"properties":{"envelope":{"type":"object"}}})),
             wcontract("acquire", "Acquire an in-flight slot for an endpoint",
-                serde_json::json!({"type":"object","required":["endpoint"],"properties":{"endpoint":{"type":"string"}}}), "fx.write"),
+                serde_json::json!({"type":"object","required":["endpoint"],"properties":{"endpoint":{"type":"string"}}}), "fe.write"),
             wcontract("release", "Release an in-flight slot",
-                serde_json::json!({"type":"object","required":["endpoint"],"properties":{"endpoint":{"type":"string"}}}), "fx.write"),
+                serde_json::json!({"type":"object","required":["endpoint"],"properties":{"endpoint":{"type":"string"}}}), "fe.write"),
             contract("inflight", "Current in-flight counts",
                 serde_json::json!({"type":"object","properties":{},"required":[]})),
         ],
@@ -185,7 +185,7 @@ pub fn fx_manifest() -> OrganelleManifest {
 
 impl Organelle for FabricDispatch {
     fn manifest(&self) -> OrganelleManifest {
-        fx_manifest()
+        fe_manifest()
     }
 
     fn handle(
@@ -321,7 +321,7 @@ impl Organelle for FabricVerify {
 
 pub struct FabricDriver;
 
-pub fn fw_manifest() -> OrganelleManifest {
+pub fn fb_manifest() -> OrganelleManifest {
     let mut m = base_manifest(
         "fabric-driver",
         "fb",
@@ -330,7 +330,7 @@ pub fn fw_manifest() -> OrganelleManifest {
             contract("validate", "Validate a driver config (manifest exists, DAG builds)",
                 serde_json::json!({"type":"object","required":["manifest_path","work_root"],"properties":{"manifest_path":{"type":"string"},"work_root":{"type":"string"},"max_waves":{"type":"integer"},"wave_timeout_ms":{"type":"integer"}}})),
             wcontract("run", "Execute the full driver run: workspaces, waves, receipts (heavyweight)",
-                serde_json::json!({"type":"object","required":["manifest_path","work_root"],"properties":{"manifest_path":{"type":"string"},"work_root":{"type":"string"},"max_waves":{"type":"integer"},"wave_timeout_ms":{"type":"integer"}}}), "fw.run"),
+                serde_json::json!({"type":"object","required":["manifest_path","work_root"],"properties":{"manifest_path":{"type":"string"},"work_root":{"type":"string"},"max_waves":{"type":"integer"},"wave_timeout_ms":{"type":"integer"}}}), "fb.run"),
         ],
     );
     m.authority.declared_valence = Valence::Candidate;
@@ -350,7 +350,7 @@ fn driver_config(input: &Value) -> Result<DriverConfig, OrganelleError> {
 
 impl Organelle for FabricDriver {
     fn manifest(&self) -> OrganelleManifest {
-        fw_manifest()
+        fb_manifest()
     }
 
     fn handle(
@@ -442,7 +442,7 @@ mod tests {
     fn dispatch_ledger_roundtrip() {
         let host = Host::new();
         register_all(&host).expect("register");
-        let w = wctx(&["fx.write"]);
+        let w = wctx(&["fe.write"]);
         let a = host.call(&w, "fe", "acquire", serde_json::json!({"endpoint":"ep1"})).expect("acquire").output;
         assert_eq!(a["count"], 1);
         let i = host.call(&w, "fe", "inflight", serde_json::json!({})).expect("inflight").output;
@@ -462,7 +462,7 @@ mod tests {
 
     #[test]
     fn all_manifests_validate() {
-        for m in [fp_manifest(), fx_manifest(), fv_manifest(), fw_manifest()] {
+        for m in [fp_manifest(), fe_manifest(), fv_manifest(), fb_manifest()] {
             let v = serde_json::to_value(&m).unwrap();
             organelle_manifest::validate_manifest_json(&v).expect("manifest validates");
         }
@@ -471,7 +471,7 @@ mod tests {
     #[test]
     fn rust_manifest_matches_static_json() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../organelles");
-        for (codon, m) in [("fp", fp_manifest()), ("fe", fx_manifest()), ("fv", fv_manifest()), ("fb", fw_manifest())] {
+        for (codon, m) in [("fp", fp_manifest()), ("fe", fe_manifest()), ("fv", fv_manifest()), ("fb", fb_manifest())] {
             let path = dir.join(format!("dispatch-fabric-{codon}.manifest.json"));
             let raw = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("missing static manifest {}: {e}", path.display()));

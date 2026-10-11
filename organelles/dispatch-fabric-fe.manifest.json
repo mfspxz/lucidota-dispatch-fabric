@@ -77,7 +77,7 @@
       },
       "mutation_class": "write",
       "op": "acquire",
-      "required_capability": "fx.write"
+      "required_capability": "fe.write"
     },
     {
       "description": "Release an in-flight slot",
@@ -94,7 +94,7 @@
       },
       "mutation_class": "write",
       "op": "release",
-      "required_capability": "fx.write"
+      "required_capability": "fe.write"
     },
     {
       "description": "Current in-flight counts",

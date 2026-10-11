@@ -57,7 +57,7 @@
       },
       "mutation_class": "write",
       "op": "run",
-      "required_capability": "fw.run"
+      "required_capability": "fb.run"
     }
   ],
   "description": "Work-order execution driver: validate config, run waves (heavyweight)",
