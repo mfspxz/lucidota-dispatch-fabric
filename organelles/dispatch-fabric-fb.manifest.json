@@ -5,7 +5,7 @@
     "mutation_class": "read_only",
     "required_capability": null
   },
-  "codon": "fw",
+  "codon": "fb",
   "contracts": [
     {
       "description": "Validate a driver config (manifest exists, DAG builds)",

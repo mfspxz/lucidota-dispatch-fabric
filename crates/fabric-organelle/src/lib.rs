@@ -164,7 +164,7 @@ impl FabricDispatch {
 pub fn fx_manifest() -> OrganelleManifest {
     let mut m = base_manifest(
         "fabric-dispatch",
-        "fx",
+        "fe",
         "Dispatch envelopes + in-flight concurrency ledger",
         vec![
             contract("create_envelope", "Build a dispatch envelope for one task attempt",
@@ -324,7 +324,7 @@ pub struct FabricDriver;
 pub fn fw_manifest() -> OrganelleManifest {
     let mut m = base_manifest(
         "fabric-driver",
-        "fw",
+        "fb",
         "Work-order execution driver: validate config, run waves (heavyweight)",
         vec![
             contract("validate", "Validate a driver config (manifest exists, DAG builds)",
@@ -385,14 +385,14 @@ impl Organelle for FabricDriver {
 pub fn register_all(host: &Arc<organelle_host::Host>) -> Result<Vec<String>, String> {
     for (org, codon) in [
         (Arc::new(FabricSpec) as Arc<dyn Organelle>, "fp"),
-        (Arc::new(FabricDispatch::new()) as Arc<dyn Organelle>, "fx"),
+        (Arc::new(FabricDispatch::new()) as Arc<dyn Organelle>, "fe"),
         (Arc::new(FabricVerify) as Arc<dyn Organelle>, "fv"),
-        (Arc::new(FabricDriver) as Arc<dyn Organelle>, "fw"),
+        (Arc::new(FabricDriver) as Arc<dyn Organelle>, "fb"),
     ] {
         host.register(org)
             .map_err(|e| format!("{codon} registration failed: {e:?}"))?;
     }
-    Ok(vec!["fp".to_string(), "fx".to_string(), "fv".to_string(), "fw".to_string()])
+    Ok(vec!["fp".to_string(), "fe".to_string(), "fv".to_string(), "fb".to_string()])
 }
 
 #[cfg(test)]
@@ -432,8 +432,8 @@ mod tests {
     fn registers_all_four_on_real_host() {
         let host = Host::new();
         let codons = register_all(&host).expect("register");
-        assert_eq!(codons, vec!["fp", "fx", "fv", "fw"]);
-        for c in ["fp", "fx", "fv", "fw"] {
+        assert_eq!(codons, vec!["fp", "fe", "fv", "fb"]);
+        for c in ["fp", "fe", "fv", "fb"] {
             assert!(host.list_manifests().iter().any(|m| m.codon == c), "codon {c}");
         }
     }
@@ -443,11 +443,11 @@ mod tests {
         let host = Host::new();
         register_all(&host).expect("register");
         let w = wctx(&["fx.write"]);
-        let a = host.call(&w, "fx", "acquire", serde_json::json!({"endpoint":"ep1"})).expect("acquire").output;
+        let a = host.call(&w, "fe", "acquire", serde_json::json!({"endpoint":"ep1"})).expect("acquire").output;
         assert_eq!(a["count"], 1);
-        let i = host.call(&w, "fx", "inflight", serde_json::json!({})).expect("inflight").output;
+        let i = host.call(&w, "fe", "inflight", serde_json::json!({})).expect("inflight").output;
         assert_eq!(i["global"], 1);
-        let r = host.call(&w, "fx", "release", serde_json::json!({"endpoint":"ep1"})).expect("release").output;
+        let r = host.call(&w, "fe", "release", serde_json::json!({"endpoint":"ep1"})).expect("release").output;
         assert_eq!(r["count"], 0);
         assert!(host.verify_chain().is_ok());
     }
@@ -471,7 +471,7 @@ mod tests {
     #[test]
     fn rust_manifest_matches_static_json() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../organelles");
-        for (codon, m) in [("fp", fp_manifest()), ("fx", fx_manifest()), ("fv", fv_manifest()), ("fw", fw_manifest())] {
+        for (codon, m) in [("fp", fp_manifest()), ("fe", fx_manifest()), ("fv", fv_manifest()), ("fb", fw_manifest())] {
             let path = dir.join(format!("dispatch-fabric-{codon}.manifest.json"));
             let raw = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("missing static manifest {}: {e}", path.display()));

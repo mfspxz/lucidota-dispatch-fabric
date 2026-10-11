@@ -5,7 +5,7 @@
     "mutation_class": "read_only",
     "required_capability": null
   },
-  "codon": "fx",
+  "codon": "fe",
   "contracts": [
     {
       "description": "Build a dispatch envelope for one task attempt",

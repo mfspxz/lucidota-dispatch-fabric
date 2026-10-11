@@ -10,9 +10,9 @@ justified). **Main tree only — the 38 `wt-*` worktree dirs are EXCLUDED.**
 | Unit | Source | Codon | Ops | Decision |
 |---|---|---|---|---|
 | Spec parsing / validation / planning | `fabric-spec` (`parse_spec`, `validate_contract`, `planner::to_task_contract` — pure) | `fp` | `parse_spec`, `validate_contract`, `to_task_contract` | **Bespoke** (`fp`). Justification: work-order spec grammar (master spec → ParsedSpec → PlannedTask → TaskContract). `ref-json-validate` checks schema conformance; this *parses a domain language* and *derives* contracts. Different computation. |
-| Dispatch envelopes + concurrency | `fabric-dispatch` (`envelope::create_envelope`, `envelope_digest`; `dispatch::{ConcurrencyCaps, InFlightLedger}`) | `fx` | `create_envelope`, `envelope_digest` (ReadOnly), `acquire`, `release` (Write, `fx.write`), `inflight` (ReadOnly) | **Bespoke** (`fx`). Justification: the fabric's dispatch mechanics — attempt envelopes pinned to policy digests, per-endpoint in-flight accounting. No ref organelle dispatches work. |
+| Dispatch envelopes + concurrency | `fabric-dispatch` (`envelope::create_envelope`, `envelope_digest`; `dispatch::{ConcurrencyCaps, InFlightLedger}`) | `fx` | `create_envelope`, `envelope_digest` (ReadOnly), `acquire`, `release` (Write, `fe.write`), `inflight` (ReadOnly) | **Bespoke** (`fe`). Justification: the fabric's dispatch mechanics — attempt envelopes pinned to policy digests, per-endpoint in-flight accounting. No ref organelle dispatches work. |
 | Evidence verification | `fabric-verify` (`attest::{parse_statement, parse_dsse_envelope, statement_digest}` — pure; `verdict::VerdictBuilder::{expect_predicates, record, finalize}`) | `fv` | `parse_statement`, `parse_dsse_envelope`, `statement_digest`, `verdict` | **Bespoke** (`fv`). Justification: in-toto/DSSE attestation parsing + predicate-verdict receipts. `ref-hash-seal` seals blobs; this *parses attestations* and *adjudicates predicates* into a VerdictReceipt. |
-| Work-order driver | `fabric-driver` (`Driver::new` config validation, `Driver::run` full execution: workspaces, waves, receipts) | `fw` | `validate` (ReadOnly), `run` (Write, `fw.run`) | **Bespoke** (`fw`). Justification: the fabric's execution engine. `run` is heavyweight by design (spawns workspaces, executes waves) — declared in execution.json. No ref organelle runs work orders. |
+| Work-order driver | `fabric-driver` (`Driver::new` config validation, `Driver::run` full execution: workspaces, waves, receipts) | `fw` | `validate` (ReadOnly), `run` (Write, `fb.run`) | **Bespoke** (`fb`). Justification: the fabric's execution engine. `run` is heavyweight by design (spawns workspaces, executes waves) — declared in execution.json. No ref organelle runs work orders. |
 
 ## Why four organelles, not one
 
@@ -58,10 +58,10 @@ gj,gi,ks,kd,ke,ak,as,mx,kx,kn,iv,ig,im,ia,ie). No collisions.
 
 - `fp`: ReadOnly, Proven (pure parse/validate). No fs, no network.
 - `fx`: `create_envelope`/`envelope_digest`/`inflight` ReadOnly;
-  `acquire`/`release` Write (`fx.write`), owns `Mutex<InFlightLedger>`.
+  `acquire`/`release` Write (`fe.write`), owns `Mutex<InFlightLedger>`.
 - `fv`: ReadOnly, Proven (pure attestation parsing; verdict builder is
   a pure state machine over supplied records).
-- `fw`: `validate` ReadOnly; `run` Write (`fw.run`), heavyweight —
+- `fw`: `validate` ReadOnly; `run` Write (`fb.run`), heavyweight —
   process spawn, filesystem read-write under the supplied work_root,
   wall-time up to 600s per envelope limits. The capability IS execution.
 - No secrets in manifests (capability names only).
