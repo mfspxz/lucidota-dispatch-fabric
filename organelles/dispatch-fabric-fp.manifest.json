@@ -1,0 +1,76 @@
+{
+  "authority": {
+    "declared_valence": "candidate",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
+  "codon": "fp",
+  "contracts": [
+    {
+      "description": "Parse a master spec text into a ParsedSpec",
+      "input_schema": {
+        "properties": {
+          "revision": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "op": "parse_spec"
+    },
+    {
+      "description": "Validate a TaskContract against spec invariants",
+      "input_schema": {
+        "properties": {
+          "contract": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "contract"
+        ],
+        "type": "object"
+      },
+      "op": "validate_contract"
+    },
+    {
+      "description": "Convert a PlannedTask into a TaskContract",
+      "input_schema": {
+        "properties": {
+          "spec_revision": {
+            "type": "string"
+          },
+          "task": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "task",
+          "spec_revision"
+        ],
+        "type": "object"
+      },
+      "op": "to_task_contract"
+    }
+  ],
+  "description": "Work-order spec parsing, contract validation, task planning (pure)",
+  "name": "fabric-spec",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
+  },
+  "schema_version": "1",
+  "transports": [
+    "native"
+  ],
+  "version": "0.1.0"
+}

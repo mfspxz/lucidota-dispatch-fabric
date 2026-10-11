@@ -1,0 +1,75 @@
+{
+  "authority": {
+    "declared_valence": "candidate",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
+  "codon": "fw",
+  "contracts": [
+    {
+      "description": "Validate a driver config (manifest exists, DAG builds)",
+      "input_schema": {
+        "properties": {
+          "manifest_path": {
+            "type": "string"
+          },
+          "max_waves": {
+            "type": "integer"
+          },
+          "wave_timeout_ms": {
+            "type": "integer"
+          },
+          "work_root": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "manifest_path",
+          "work_root"
+        ],
+        "type": "object"
+      },
+      "op": "validate"
+    },
+    {
+      "description": "Execute the full driver run: workspaces, waves, receipts (heavyweight)",
+      "input_schema": {
+        "properties": {
+          "manifest_path": {
+            "type": "string"
+          },
+          "max_waves": {
+            "type": "integer"
+          },
+          "wave_timeout_ms": {
+            "type": "integer"
+          },
+          "work_root": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "manifest_path",
+          "work_root"
+        ],
+        "type": "object"
+      },
+      "mutation_class": "write",
+      "op": "run",
+      "required_capability": "fw.run"
+    }
+  ],
+  "description": "Work-order execution driver: validate config, run waves (heavyweight)",
+  "name": "fabric-driver",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
+  },
+  "schema_version": "1",
+  "transports": [
+    "native"
+  ],
+  "version": "0.1.0"
+}

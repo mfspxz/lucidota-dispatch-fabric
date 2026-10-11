@@ -1,0 +1,35 @@
+{
+  "execution_personality": {
+    "devices": "none",
+    "filesystem": {
+      "allowlist": [
+        "${FW_WORK_ROOT}"
+      ],
+      "mode": "read-write"
+    },
+    "network": "process-spawn",
+    "platform": "linux-userland",
+    "process": "spawn (worker tasks)",
+    "sandbox": "none",
+    "secrets": "none-required"
+  },
+  "kill_semantics": {
+    "kill": "drop in-flight; host emits final receipt",
+    "policy": "suspend-first per fabric doctrine",
+    "state": "run-scoped dirs (outbox/inbox/workspaces); kill drops in-flight wave",
+    "suspend": "no-op (no persistent state; in-flight call may be dropped)"
+  },
+  "provenance": {
+    "build_source_commit": "<filled at registration>",
+    "manifest_hash_pinned_in_receipts": true,
+    "valence": "candidate (heavyweight work-order execution)"
+  },
+  "resource_envelope": {
+    "cpu_cores": 2,
+    "io": "read-write under work_root",
+    "memory_mb": 2048,
+    "wall_time_s": 900
+  },
+  "codon": "fw",
+  "organelle": "fabric-driver"
+}

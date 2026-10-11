@@ -1,0 +1,121 @@
+{
+  "authority": {
+    "declared_valence": "candidate",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
+  "codon": "fx",
+  "contracts": [
+    {
+      "description": "Build a dispatch envelope for one task attempt",
+      "input_schema": {
+        "properties": {
+          "attempt": {
+            "type": "integer"
+          },
+          "contract": {
+            "type": "object"
+          },
+          "endpoint": {
+            "type": "string"
+          },
+          "max_tokens": {
+            "type": "integer"
+          },
+          "output_schema": {
+            "type": "object"
+          },
+          "prompt_digest": {
+            "type": "string"
+          },
+          "timeout_ms": {
+            "type": "integer"
+          },
+          "workspace": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "contract",
+          "prompt_digest",
+          "endpoint",
+          "workspace",
+          "attempt"
+        ],
+        "type": "object"
+      },
+      "op": "create_envelope"
+    },
+    {
+      "description": "Content digest of a dispatch envelope",
+      "input_schema": {
+        "properties": {
+          "envelope": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "envelope"
+        ],
+        "type": "object"
+      },
+      "op": "envelope_digest"
+    },
+    {
+      "description": "Acquire an in-flight slot for an endpoint",
+      "input_schema": {
+        "properties": {
+          "endpoint": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "endpoint"
+        ],
+        "type": "object"
+      },
+      "mutation_class": "write",
+      "op": "acquire",
+      "required_capability": "fx.write"
+    },
+    {
+      "description": "Release an in-flight slot",
+      "input_schema": {
+        "properties": {
+          "endpoint": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "endpoint"
+        ],
+        "type": "object"
+      },
+      "mutation_class": "write",
+      "op": "release",
+      "required_capability": "fx.write"
+    },
+    {
+      "description": "Current in-flight counts",
+      "input_schema": {
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "op": "inflight"
+    }
+  ],
+  "description": "Dispatch envelopes + in-flight concurrency ledger",
+  "name": "fabric-dispatch",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
+  },
+  "schema_version": "1",
+  "transports": [
+    "native"
+  ],
+  "version": "0.1.0"
+}
