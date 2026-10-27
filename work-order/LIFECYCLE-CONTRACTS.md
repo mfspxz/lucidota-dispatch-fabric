@@ -61,6 +61,16 @@ with bound evidence), DISPROVEN (rejected with defeating evidence), or UNKNOWN
   enumerated in the cancellation record; unknown side effects keep the task
   UNKNOWN, never ACCEPTED.
 
+## Notion notes (standing practice, Zack 2026-10-10)
+
+- `VERIFYING → ACCEPTED`: the integrator appends a dated entry to the Notion
+  Work Order Log (`3f698a9c-4d31-8154-a3ec-fddbe0d84c84`): task ID, objective,
+  verdict, evidence pointer. No work order closes silently.
+- Every planning phase gets its own dated note.
+- Conversations that decide things are meetings: the agent writes meeting
+  notes to the Notion Meeting Notes page (`3f698a9c-4d31-8116-81ec-dd5e9c6260fb`).
+- Targeted appends, never full rewrites.
+
 ## What this kills
 
 - Worker self-certification ("done" closing tasks).
