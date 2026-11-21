@@ -1,0 +1,97 @@
+{
+  "authority": {
+    "declared_valence": "candidate",
+    "granted_capabilities": [],
+    "mutation_class": "read_only",
+    "required_capability": null
+  },
+  "codon": "fv",
+  "contracts": [
+    {
+      "description": "Parse an in-toto statement from JSON bytes",
+      "input_schema": {
+        "properties": {
+          "json": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "json"
+        ],
+        "type": "object"
+      },
+      "op": "parse_statement"
+    },
+    {
+      "description": "Parse a DSSE envelope from JSON",
+      "input_schema": {
+        "properties": {
+          "json": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "json"
+        ],
+        "type": "object"
+      },
+      "op": "parse_dsse_envelope"
+    },
+    {
+      "description": "Content digest of an in-toto statement",
+      "input_schema": {
+        "properties": {
+          "statement": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "statement"
+        ],
+        "type": "object"
+      },
+      "op": "statement_digest"
+    },
+    {
+      "description": "Record predicate verdicts and finalize a VerdictReceipt",
+      "input_schema": {
+        "properties": {
+          "predicate_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "records": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "requirement_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "requirement_id",
+          "predicate_ids",
+          "records"
+        ],
+        "type": "object"
+      },
+      "op": "verdict"
+    }
+  ],
+  "description": "Evidence verification: in-toto/DSSE attestation parsing + predicate verdicts",
+  "name": "fabric-verify",
+  "receipt_policy": {
+    "algorithm": "sha256",
+    "chain": true,
+    "content_addressed": true
+  },
+  "schema_version": "1",
+  "transports": [
+    "native"
+  ],
+  "version": "0.1.0"
+}

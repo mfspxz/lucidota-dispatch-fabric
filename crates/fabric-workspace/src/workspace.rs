@@ -314,8 +314,14 @@ mod tests {
         let task = TaskId::new("T071").unwrap();
 
         let ws = create_workspace(&cfg, &sha, &task, 1).unwrap();
-        assert_eq!(ws.id, "T071-a1");
-        assert_eq!(ws.branch, "w1/T071-a1");
+        // DS2-003: the ID carries a random suffix for unpredictability;
+        // the `{task}-a{attempt}` prefix stays human-readable.
+        assert!(
+            ws.id.starts_with("T071-a1-"),
+            "expected T071-a1-<suffix>, got {}",
+            ws.id
+        );
+        assert_eq!(ws.branch, format!("w1/{}", ws.id));
         assert_eq!(ws.base_commit, sha);
         assert!(ws.path.is_dir());
         assert!(ws.path.join("seed.txt").is_file());

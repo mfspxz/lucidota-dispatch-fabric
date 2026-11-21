@@ -216,6 +216,10 @@ pub(crate) fn test_event(ts: u64) -> FabricEvent {
 }
 
 #[cfg(test)]
+/// TEST CHARACTER (R-7, 2026-10-10): PROPERTY suite. These tests state
+/// security invariants of the hash chain (tamper/append-order/verify
+/// semantics) without naming implementation internals. Never rewrite an
+/// expectation here to match a behavior change without adversarial sign-off.
 mod tests {
     use super::*;
 

@@ -1,5 +1,11 @@
 # Dogfood report — fabric-driver self-hosting run 1
 
+> ARCHIVAL (R-10, 2026-10-10): this report covers run 1 ONLY. Runs 2a, 2b, 3,
+> 4a, 4b, 5, 5b completed (DRIVER-DONE markers present) with no report
+> updates — record-keeping lagged the loop. The live record for later runs
+> is each run's `driver.log` + hash-chained `events.jsonl` in
+> `dogfood/run*/`. Do not read this file as a current status summary.
+
 Date: 2026-10-10. Driver: `fabric-driver` examples/run. Manifest: 3-task chain (DOG-A → DOG-B → DOG-C).
 
 ## Result: Complete, 3 waves, exit 0
