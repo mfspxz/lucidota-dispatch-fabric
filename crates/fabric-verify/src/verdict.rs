@@ -123,14 +123,13 @@ impl VerdictBuilder {
         };
         let canonical = serde_json::to_string(&(&receipt.requirement_id, &receipt.predicates, &receipt.overall))
             .map_err(|e| FabricError::MalformedOutput(e.to_string()))?;
-        // FNV-1a over the canonical JSON. Integrity-only (not a security
-        // boundary); stable across processes, unlike SipHash.
-        let mut h: u64 = 0xcbf29ce484222325;
-        for b in canonical.bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-        receipt.receipt_digest = format!("fnv1a64:{:016x}", h);
+        // SHA-256 over the canonical JSON, as documented on the field.
+        // (Was FNV-1a emitting `fnv1a64:...` — bug-hunt fix 2026-11-24;
+        // matches fabric-records' sha256_prefixed contract.)
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(canonical.as_bytes());
+        receipt.receipt_digest = format!("sha256:{:x}", h.finalize());
         Ok(receipt)
     }
 }
@@ -200,6 +199,22 @@ mod tests {
     fn empty_or_dup_predicate_set_rejected() {
         assert!(VerdictBuilder::expect_predicates("R", vec![]).is_err());
         assert!(VerdictBuilder::expect_predicates("R", vec!["p".to_string(), "p".to_string()]).is_err());
+    }
+
+    #[test]
+    fn receipt_digest_is_sha256_of_canonical() {
+        // Regression: field is documented as "sha256 over the canonical JSON"
+        // but finalize() emitted an FNV-1a digest (`fnv1a64:...`).
+        use sha2::{Digest, Sha256};
+        let mut b = builder();
+        b.record(pv("p1", Verdict::Pass)).unwrap();
+        b.record(pv("p2", Verdict::Pass)).unwrap();
+        let r = b.finalize().unwrap();
+        let canonical =
+            serde_json::to_string(&(&r.requirement_id, &r.predicates, &r.overall)).unwrap();
+        let mut h = Sha256::new();
+        h.update(canonical.as_bytes());
+        assert_eq!(r.receipt_digest, format!("sha256:{:x}", h.finalize()));
     }
 
     #[test]
