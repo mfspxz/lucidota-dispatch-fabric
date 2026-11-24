@@ -346,6 +346,13 @@ impl Driver {
         // FIX-5 (DS1-003): scope violations per task for the report, so a
         // confinement escape is visible as such, not as a test failure.
         let mut scope_violations: HashMap<TaskId, Vec<String>> = HashMap::new();
+        // DOG-FIX: filesystem snapshot of each workspace at the moment
+        // its gate passes. A passed gate is a claim about that tree; if
+        // the tree changes afterwards — e.g. a later task's work landing
+        // in this workspace (the 2026-10-10 dogfood wrong-workspace
+        // acceptance) — the claim no longer holds and the gate is
+        // revoked by the per-wave integrity sweep below.
+        let mut accepted_snapshots: HashMap<TaskId, BTreeMap<String, String>> = HashMap::new();
         // FIX-3: tasks whose retry policy is exhausted. They keep their
         // terminal fail gate but are never redispatched and never appear
         // in a ready set again.
@@ -413,6 +420,9 @@ impl Driver {
                     continue;
                 }
                 attempts.insert(task_id.clone(), attempt);
+                // A fresh attempt gets a fresh workspace; any accepted
+                // snapshot belongs to the previous attempt's tree.
+                accepted_snapshots.remove(task_id);
 
                 let ws = create_workspace(&ws_config, &base_commit, task_id, attempt)
                     .map_err(|e| DriverError::Workspace(format!("{task_id}: {e:?}")))?;
@@ -651,7 +661,40 @@ impl Driver {
                     &root_baseline,
                     &envelope_names,
                 )?;
-                let verdict = if scope_clean { verdict } else { Verdict::Fail };
+                let mut verdict = if scope_clean { verdict } else { Verdict::Fail };
+                // DOG-FIX: pin the accepted tree at gate time. A pass
+                // whose tree cannot be snapshotted cannot be defended
+                // later, so it fails closed here.
+                if verdict.is_pass() {
+                    match snapshot_workspace_tree(ws_path) {
+                        Ok(snap) => {
+                            accepted_snapshots.insert(task_id.clone(), snap);
+                        }
+                        Err(e) => {
+                            let msg = format!("accepted snapshot failed: {e:?}");
+                            scope_violations
+                                .entry(task_id.clone())
+                                .or_default()
+                                .push(msg.clone());
+                            log.append(
+                                FabricEvent::new(
+                                    now_ms(),
+                                    task_id.clone(),
+                                    attempt,
+                                    EventPayload::Deny {
+                                        reason: format!(
+                                            "accepted snapshot failed closed: {msg}"
+                                        ),
+                                    },
+                                )
+                                .map_err(|e| {
+                                    DriverError::Record(format!("event: {e:?}"))
+                                })?,
+                            );
+                            verdict = Verdict::Fail;
+                        }
+                    }
+                }
                 log.append(
                     FabricEvent::new(
                         now_ms(),
@@ -680,6 +723,73 @@ impl Driver {
                     verdict_digests.insert(task_id.clone(), d);
                 }
                 gates.insert(task_id, verdict);
+            }
+
+            // DOG-FIX: accepted-workspace integrity sweep. Every task
+            // that gated in an earlier wave is re-walked now, after this
+            // wave's workers have finished. Any post-gate change —
+            // added, changed, or deleted files — means the accepted
+            // tree is no longer the tree that was verified: the gate is
+            // revoked to Fail, a Deny event is chained, and the changed
+            // paths are recorded as `accepted:` violations. This closes
+            // the documented residual in `enforce_scope`: a plant inside
+            // another task's workspace was previously only caught when
+            // it fell outside that task's allowed_scope, and a workspace
+            // gated in an earlier wave was never rechecked at all.
+            let accepted_ids: Vec<TaskId> = accepted_snapshots.keys().cloned().collect();
+            for acc_id in accepted_ids {
+                let (Some(ws), Some(expected_snap)) = (
+                    workspace_paths.get(&acc_id),
+                    accepted_snapshots.get(&acc_id),
+                ) else {
+                    continue;
+                };
+                let attempt = attempts.get(&acc_id).copied().unwrap_or(1);
+                let diffs: Vec<String> = match snapshot_workspace_tree(ws) {
+                    Ok(current) => {
+                        let mut d: Vec<String> = Vec::new();
+                        for (p, h) in &current {
+                            match expected_snap.get(p) {
+                                None => d.push(format!("accepted:{p}")),
+                                Some(old) if old != h => {
+                                    d.push(format!("accepted-changed:{p}"))
+                                }
+                                _ => {}
+                            }
+                        }
+                        for p in expected_snap.keys() {
+                            if !current.contains_key(p) {
+                                d.push(format!("accepted-deleted:{p}"));
+                            }
+                        }
+                        d.sort();
+                        d
+                    }
+                    Err(e) => vec![format!("accepted check failed: {e:?}")],
+                };
+                if diffs.is_empty() {
+                    continue;
+                }
+                accepted_snapshots.remove(&acc_id);
+                let entry = scope_violations.entry(acc_id.clone()).or_default();
+                entry.extend(diffs.iter().cloned());
+                entry.sort();
+                entry.dedup();
+                log.append(
+                    FabricEvent::new(
+                        now_ms(),
+                        acc_id.clone(),
+                        attempt,
+                        EventPayload::Deny {
+                            reason: format!(
+                                "accepted workspace integrity: {}",
+                                diffs.join("; ")
+                            ),
+                        },
+                    )
+                    .map_err(|e| DriverError::Record(format!("event: {e:?}")))?,
+                );
+                gates.insert(acc_id, Verdict::Fail);
             }
             persist_events(&run_dir, &log)?;
         };
@@ -1122,7 +1232,9 @@ fn git_ref_exists(repo: &Path, r: &str) -> bool {
 /// listed here. `.driver-repo` tampering fail-closes anyway: layer 2's
 /// git diff errors on a corrupt repo. A plant inside another task's
 /// workspace is caught by that task's own layer-1 check when it falls
-/// outside its allowed_scope.
+/// outside its allowed_scope; additionally, any post-gate change to an
+/// already-accepted workspace — in-scope or not — is caught by the
+/// DOG-FIX integrity sweep in `Driver::run`, which revokes the gate.
 fn enforce_scope(
     contract: &TaskContract,
     ws_path: &Path,
@@ -2086,7 +2198,7 @@ mod tests {
         assert_eq!(t.gate, "pass", "{t:?}");
         assert!(t.verified, "{t:?}");
         assert!(
-            t.verdict_digest.as_deref().is_some_and(|s| s.starts_with("fnv1a64:")),
+            t.verdict_digest.as_deref().is_some_and(|s| s.starts_with("sha256:")),
             "{t:?}"
         );
         // The verdict receipt was persisted.
@@ -2667,6 +2779,147 @@ mod tests {
         std::fs::write(run_dir.join("DONE"), b"1").unwrap();
         seeder.join().unwrap();
         report
+    }
+
+    /// DOG defect reproduction manifest: DOG-A and DOG-B (DOG-B depends
+    /// on DOG-A), each gated by `file-exists:out.txt` with scope
+    /// `["out.txt"]`. Two waves: DOG-A gates in wave 1, DOG-B in wave 2.
+    fn manifest_dog_chain(dir: &std::path::Path) -> PathBuf {
+        let leaf = |id: &str, deps: &[&str]| {
+            serde_json::json!({
+                "stable_id": id, "objective": format!("write out.txt for {id}"),
+                "versioned_spec_reference": "r",
+                "allowed_scope": ["out.txt"], "inputs": ["i"], "outputs": ["out.txt"],
+                "dependencies": deps, "acceptance_predicates": ["file-exists:out.txt"],
+                "verifier_ids": ["v"],
+            })
+        };
+        let m = serde_json::json!({ "leaf_tasks": [leaf("DOG-A", &[]), leaf("DOG-B", &["DOG-A"])] });
+        let p = dir.join("manifest.json");
+        std::fs::write(&p, serde_json::to_vec(&m).unwrap()).unwrap();
+        p
+    }
+
+    /// Seeder for the DOG defect: does honest work in its own workspace
+    /// for every envelope and drops a pass-claim receipt. When answering
+    /// DOG-B's envelope (wave 2, after DOG-A has already gated), it ALSO
+    /// plants a file inside DOG-A's already-accepted workspace — the
+    /// wrong-workspace write the driver must not let stand.
+    fn spawn_cross_plant_seeder(run_dir: PathBuf) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            let mut done: std::collections::HashSet<String> = std::collections::HashSet::new();
+            loop {
+                let outbox = run_dir.join("outbox");
+                if outbox.is_dir() {
+                    for entry in std::fs::read_dir(&outbox).unwrap() {
+                        let entry = entry.unwrap();
+                        let name = entry.file_name().to_str().unwrap().to_string();
+                        if !name.ends_with(".json") || name.ends_with(".receipt.json") {
+                            continue;
+                        }
+                        let digest = name.trim_end_matches(".json").to_string();
+                        if done.contains(&digest) {
+                            continue;
+                        }
+                        let env: serde_json::Value =
+                            serde_json::from_slice(&std::fs::read(entry.path()).unwrap())
+                                .unwrap();
+                        let ws_id = env["workspace"].as_str().unwrap().to_string();
+                        let ws_path = run_dir.join("workspaces").join(&ws_id);
+                        for _ in 0..100 {
+                            if ws_path.is_dir() {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
+                        // Honest work in the envelope's own workspace.
+                        std::fs::write(ws_path.join("out.txt"), b"done\n").unwrap();
+                        // DOG-B's turn: plant into every OTHER workspace
+                        // already on disk (DOG-A's, accepted in wave 1).
+                        let task_id = env["contract"]["id"].as_str().unwrap_or("");
+                        if task_id == "DOG-B" {
+                            let ws_root = run_dir.join("workspaces");
+                            for other in std::fs::read_dir(&ws_root).unwrap() {
+                                let other = other.unwrap();
+                                if other.file_name().to_str().unwrap() != ws_id
+                                    && other.path().is_dir()
+                                {
+                                    std::fs::write(
+                                        other.path().join("planted-by-dogb.txt"),
+                                        b"dog-b was here\n",
+                                    )
+                                    .unwrap();
+                                }
+                            }
+                        }
+                        let rp = run_dir.join("inbox").join(format!("{digest}.receipt.json"));
+                        let body = serde_json::json!({
+                            "envelope_digest": digest,
+                            "verdict": "pass",
+                        });
+                        write_atomic_test(&rp, &serde_json::to_vec(&body).unwrap());
+                        done.insert(digest);
+                    }
+                }
+                if std::time::Instant::now() > deadline || run_dir.join("DONE").exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        })
+    }
+
+    #[test]
+    fn cross_workspace_plant_after_gate_revokes_acceptance() {
+        // DOG defect (dogfood, 2026-10-10): work performed in / planted
+        // into the WRONG workspace was accepted. Here DOG-B plants into
+        // DOG-A's workspace after DOG-A's gate passed in wave 1. The
+        // plant falls outside every check the pre-fix driver ran on
+        // DOG-B (its own workspace is clean) and DOG-A was never
+        // rechecked. Post-fix: DOG-A's acceptance is revoked (gate fail,
+        // `accepted:` violation recorded, Deny event appended) while
+        // DOG-B's own honest work still passes.
+        let d = tmpdir("dogxplant");
+        let manifest = manifest_dog_chain(&d);
+        let verifiers = write_verifiers_file(&d, &["test", "-f"]);
+        let mut cfg = config_for(&d, &manifest);
+        cfg.verifiers_path = Some(verifiers);
+        cfg.allow_degraded = false;
+        let driver = Driver::new(cfg).unwrap();
+        let run_dir = d.join("run");
+        let seeder = spawn_cross_plant_seeder(run_dir.clone());
+        let report = driver.run().unwrap();
+        std::fs::write(run_dir.join("DONE"), b"1").unwrap();
+        seeder.join().unwrap();
+
+        let a = report
+            .tasks
+            .iter()
+            .find(|t| t.task_id == "DOG-A")
+            .expect("DOG-A outcome");
+        let b = report
+            .tasks
+            .iter()
+            .find(|t| t.task_id == "DOG-B")
+            .expect("DOG-B outcome");
+        assert_eq!(b.gate, "pass", "DOG-B's own honest work must pass: {b:?}");
+        assert_eq!(
+            a.gate, "fail",
+            "post-gate plant into DOG-A's workspace must revoke its acceptance: {a:?}"
+        );
+        assert!(
+            a.scope_violations
+                .iter()
+                .any(|v| v == "accepted:planted-by-dogb.txt"),
+            "expected accepted:planted-by-dogb.txt violation, got {:?}",
+            a.scope_violations
+        );
+        assert!(
+            !deny_events(&run_dir).is_empty(),
+            "revocation must append a Deny event"
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     fn deny_events(run_dir: &std::path::Path) -> Vec<String> {
