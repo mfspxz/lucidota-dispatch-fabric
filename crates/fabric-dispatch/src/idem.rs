@@ -394,8 +394,24 @@ impl DurableEffectLog {
             let text = match std::str::from_utf8(line) {
                 Ok(t) => t.trim_end_matches(['\n', '\r']),
                 Err(_) => {
-                    // Non-UTF8 tail can only be a torn append: truncate.
-                    break;
+                    // Same torn-tail rule as the JSON path below (and
+                    // as ORL1 after organelle-host c39dd48): only a
+                    // partial FINAL line — no trailing newline, at
+                    // EOF — is a torn append. A non-UTF-8 line
+                    // anywhere else is corruption: fail closed and
+                    // leave the file untouched, never truncate away
+                    // the valid records that follow it.
+                    let is_torn_tail =
+                        offset >= bytes.len() && !line.ends_with(b"\n");
+                    if is_torn_tail {
+                        break;
+                    }
+                    return Err(fabric_types::FabricError::InvalidInput {
+                        field: "effect_log",
+                        reason: format!(
+                            "non-UTF8 effect record at byte {line_start}"
+                        ),
+                    });
                 }
             };
             if text.is_empty() {
@@ -785,6 +801,87 @@ mod tests {
         let log = DurableEffectLog::open(&path).unwrap();
         assert_eq!(
             log.check(&key("torn:1")),
+            IdempotentOutcome::ReservedUnknown { reserved_ms: 1000 }
+        );
+        assert_eq!(log.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mid_file_invalid_utf8_refuses_recovery_without_modifying_file() {
+        // P2 regression (pattern propagated from the ORL1 fix,
+        // organelle-host c39dd48): a non-UTF-8 line in the MIDDLE of
+        // the file is corruption, not a torn tail. Open must fail
+        // closed and the file must stay byte-identical — truncating
+        // here would silently discard every valid record after the
+        // bad line.
+        let dir = std::env::temp_dir().join(format!(
+            "lucidota-effect-midbad-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("effects.jsonl");
+        let line1 = serde_json::to_string(&EffectRecord::Reserve {
+            key: key("mid:1"),
+            effect: EffectKind::ExternalPost,
+            task_id: TaskId::new("T001").unwrap(),
+            attempt: 1,
+            reserved_ms: 1000,
+        })
+        .unwrap();
+        let line2 = serde_json::to_string(&EffectRecord::Reserve {
+            key: key("mid:2"),
+            effect: EffectKind::ExternalPost,
+            task_id: TaskId::new("T001").unwrap(),
+            attempt: 1,
+            reserved_ms: 1001,
+        })
+        .unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(line1.as_bytes());
+        bytes.push(b'\n');
+        bytes.extend_from_slice(b"\xff\xfe\x00bad\n"); // complete line, invalid UTF-8
+        bytes.extend_from_slice(line2.as_bytes());
+        bytes.push(b'\n');
+        std::fs::write(&path, &bytes).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(DurableEffectLog::open(&path).is_err());
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(before, after, "refused open must not modify the file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn torn_tail_invalid_utf8_still_recovers_valid_prefix() {
+        // The legitimate torn tail: non-UTF-8 bytes as the FINAL
+        // line with no trailing newline (crash mid-append) still
+        // truncate to the valid prefix on reopen.
+        let dir = std::env::temp_dir().join(format!(
+            "lucidota-effect-tornutf8-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("effects.jsonl");
+        {
+            let mut log = DurableEffectLog::open(&path).unwrap();
+            log.reserve(
+                key("tornutf8:1"),
+                EffectKind::ExternalPost,
+                TaskId::new("T001").unwrap(),
+                1,
+                1000,
+            )
+            .unwrap();
+        }
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(b"\xff\xfe partial").unwrap();
+            f.sync_all().unwrap();
+        }
+        let log = DurableEffectLog::open(&path).unwrap();
+        assert_eq!(
+            log.check(&key("tornutf8:1")),
             IdempotentOutcome::ReservedUnknown { reserved_ms: 1000 }
         );
         assert_eq!(log.len(), 1);
