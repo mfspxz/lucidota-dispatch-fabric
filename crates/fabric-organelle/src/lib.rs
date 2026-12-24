@@ -460,6 +460,73 @@ mod tests {
         assert!(host.call(&ctx(), "fv", "parse_dsse_envelope", serde_json::json!({"json":"{}"})).is_err());
     }
 
+    // WAVE4-4: fp/fb dispatch coverage (fe/fv already had it).
+    #[test]
+    fn fp_dispatch_parse_plan_validate() {
+        let host = Host::new();
+        register_all(&host).expect("register");
+        let spec = host.call(&ctx(), "fp", "parse_spec", serde_json::json!({
+            "text": "# Heading\n\nREQ: the system must boot\n", "revision": "spec-v1"}))
+            .expect("parse_spec").output;
+        assert!(spec["spec"].is_object(), "{spec}");
+        // Negative controls: missing field and malformed revision refuse.
+        assert!(host.call(&ctx(), "fp", "parse_spec",
+            serde_json::json!({"text": "REQ: x\n"})).is_err());
+        assert!(host.call(&ctx(), "fp", "parse_spec", serde_json::json!({
+            "text": "REQ: x\n", "revision": "1bad id"})).is_err());
+        // PlannedTask -> TaskContract through dispatch, then validate it.
+        let task = serde_json::json!({
+            "id": "T001", "class": "IMPLEMENT", "objective": "implement T001",
+            "requirement_ids": ["REQ-0000000000000001"],
+            "inputs": ["spec"], "outputs": ["T001.out"], "dependencies": [],
+            "scope_paths": ["crates/x"],
+            "acceptance": [{"description": "it works", "evidence_required": true}],
+            "verifiers": ["cargo-test"]});
+        let contract = host.call(&ctx(), "fp", "to_task_contract", serde_json::json!({
+            "task": task, "spec_revision": "spec-v1"}))
+            .expect("to_task_contract").output["contract"].clone();
+        let valid = host.call(&ctx(), "fp", "validate_contract",
+            serde_json::json!({"contract": contract})).expect("validate").output;
+        assert_eq!(valid["valid"], true);
+        // Garbage contract and unknown op refuse, never valid:true.
+        assert!(host.call(&ctx(), "fp", "validate_contract",
+            serde_json::json!({"contract": {"nope": 1}})).is_err());
+        assert!(host.call(&ctx(), "fp", "no_such_op", serde_json::json!({})).is_err());
+        assert!(host.verify_chain().is_ok());
+    }
+
+    #[test]
+    fn fb_dispatch_validate_and_run_gate() {
+        let host = Host::new();
+        register_all(&host).expect("register");
+        let root = std::env::temp_dir().join(format!("fabric-fb-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let manifest = root.join("manifest.json");
+        std::fs::write(&manifest, "{}").unwrap();
+        let base = serde_json::json!({
+            "manifest_path": manifest.to_string_lossy(),
+            "work_root": root.join("work").to_string_lossy()});
+        // Degraded mode fails closed without verifiers/allow_degraded.
+        assert!(host.call(&ctx(), "fb", "validate", base.clone()).is_err());
+        // Explicit allow_degraded validates.
+        let mut degraded = base.clone();
+        degraded["allow_degraded"] = serde_json::json!(true);
+        let out = host.call(&ctx(), "fb", "validate", degraded).expect("validate").output;
+        assert_eq!(out["valid"], true);
+        // Missing manifest refuses.
+        assert!(host.call(&ctx(), "fb", "validate", serde_json::json!({
+            "manifest_path": root.join("absent.json").to_string_lossy(),
+            "work_root": root.join("work").to_string_lossy(),
+            "allow_degraded": true})).is_err());
+        // run is capability-gated by the host before the handler runs.
+        let e = host.call(&ctx(), "fb", "run", base.clone()).unwrap_err();
+        assert_eq!(e.verdict, organelle_host::CallVerdict::Denied);
+        assert!(host.call(&ctx(), "fb", "no_such_op", serde_json::json!({})).is_err());
+        assert!(host.verify_chain().is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn all_manifests_validate() {
         for m in [fp_manifest(), fe_manifest(), fv_manifest(), fb_manifest()] {
