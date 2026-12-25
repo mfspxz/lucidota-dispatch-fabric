@@ -234,8 +234,16 @@ impl ReceiptStore {
                 receipt_digest,
             } => {
                 self.next_seq = self.next_seq.max(seq + 1);
-                if let Some(rec) = self.records.get_mut(&(task_id, attempt)) {
-                    if rec.status == AttemptStatus::Running {
+                if let Some(rec) = self.records.get_mut(&(task_id.clone(), attempt)) {
+                    // Replay enforces the same invariant as commit_attempt:
+                    // a forged/torn WAL commit frame with no evidence, or
+                    // a digest that does not recompute over the evidence,
+                    // must not mint a receipt on reopen.
+                    if rec.status == AttemptStatus::Running
+                        && !rec.evidence.is_empty()
+                        && receipt_digest
+                            == receipt_digest_fn(&task_id, attempt, &rec.evidence)
+                    {
                         rec.status = AttemptStatus::Committed;
                         rec.receipt_digest = Some(receipt_digest);
                         rec.last_seq = seq;
@@ -244,9 +252,11 @@ impl ReceiptStore {
             }
             Frame::Set { seq, record } => {
                 self.next_seq = self.next_seq.max(seq + 1);
-                let mut record = record;
-                record.last_seq = seq;
-                self.records.insert(record.key(), record);
+                if committed_record_is_valid(&record) {
+                    let mut record = record;
+                    record.last_seq = seq;
+                    self.records.insert(record.key(), record);
+                }
             }
         }
     }
@@ -360,7 +370,7 @@ impl ReceiptStore {
                 reason: "commit requires at least one evidence record".to_string(),
             });
         }
-        let digest = receipt_digest(task_id, attempt, &rec.evidence);
+        let digest = receipt_digest_fn(task_id, attempt, &rec.evidence);
         let seq = self.append_durable(FrameOp::Commit {
             task_id: task_id.clone(),
             attempt,
@@ -394,8 +404,20 @@ impl ReceiptStore {
     }
 }
 
+/// A Committed record is valid only with >=1 evidence whose digest
+/// recomputes. Non-committed records carry no such requirement.
+fn committed_record_is_valid(record: &AttemptRecord) -> bool {
+    record.status != AttemptStatus::Committed
+        || (!record.evidence.is_empty()
+            && record.receipt_digest.as_deref()
+                == Some(
+                    receipt_digest_fn(&record.task_id, record.attempt, &record.evidence)
+                        .as_str(),
+                ))
+}
+
 /// Canonical receipt digest: sha256 over JSON with sorted evidence.
-fn receipt_digest(task_id: &TaskId, attempt: u32, evidence: &[EvidenceRef]) -> String {
+fn receipt_digest_fn(task_id: &TaskId, attempt: u32, evidence: &[EvidenceRef]) -> String {
     let mut ev: Vec<serde_json::Value> = evidence
         .iter()
         .map(|e| serde_json::json!({"name": e.name, "digest": e.digest}))
@@ -464,6 +486,13 @@ impl AttemptJournal for ReceiptStore {
     }
 
     fn put_attempt(&mut self, record: &AttemptRecord) -> Result<()> {
+        if !committed_record_is_valid(record) {
+            return Err(FabricError::InvalidInput {
+                field: "evidence",
+                reason: "committed record requires >=1 evidence and a recomputing receipt_digest"
+                    .to_string(),
+            });
+        }
         let seq = self.append_durable(FrameOp::Set {
             record: record.clone(),
         })?;
@@ -638,22 +667,22 @@ mod tests {
 
     #[test]
     fn receipt_digest_covers_evidence_and_is_stable() {
-        let d1 = receipt_digest(&tid("t-x"), 1, &[EvidenceRef {
+        let d1 = receipt_digest_fn(&tid("t-x"), 1, &[EvidenceRef {
             name: "a".into(),
             digest: "sha256:1".into(),
         }]);
-        let d2 = receipt_digest(&tid("t-x"), 1, &[EvidenceRef {
+        let d2 = receipt_digest_fn(&tid("t-x"), 1, &[EvidenceRef {
             name: "a".into(),
             digest: "sha256:1".into(),
         }]);
         assert_eq!(d1, d2);
-        let d3 = receipt_digest(&tid("t-x"), 1, &[EvidenceRef {
+        let d3 = receipt_digest_fn(&tid("t-x"), 1, &[EvidenceRef {
             name: "a".into(),
             digest: "sha256:2".into(),
         }]);
         assert_ne!(d1, d3);
         // Evidence order does not matter.
-        let d4 = receipt_digest(
+        let d4 = receipt_digest_fn(
             &tid("t-x"),
             1,
             &[
@@ -661,7 +690,7 @@ mod tests {
                 EvidenceRef { name: "a".into(), digest: "sha256:1".into() },
             ],
         );
-        let d5 = receipt_digest(
+        let d5 = receipt_digest_fn(
             &tid("t-x"),
             1,
             &[
@@ -670,5 +699,32 @@ mod tests {
             ],
         );
         assert_eq!(d4, d5);
+    }
+
+    #[test]
+    fn forged_commit_frame_without_evidence_mints_no_receipt_on_reopen() {
+        let dir = scratch_dir();
+        let task = tid("t-forged-1");
+        {
+            let mut s = ReceiptStore::open(&dir).unwrap();
+            s.begin_attempt(&task, 1).unwrap();
+            // Forge a commit frame directly into the WAL: no evidence.
+            use std::io::Write;
+            let mut f = OpenOptions::new().append(true).open(dir.join(WAL_NAME)).unwrap();
+            f.write_all(b"{\"op\":\"commit\",\"seq\":999,\"task_id\":\"t-forged-1\",\"attempt\":1,\"receipt_digest\":\"sha256:deadbeef\"}\n").unwrap();
+            // The journal seam must refuse the same forgery in-process.
+            let forged = AttemptRecord {
+                task_id: task.clone(),
+                attempt: 2,
+                status: AttemptStatus::Committed,
+                evidence: Vec::new(),
+                receipt_digest: Some("sha256:deadbeef".into()),
+                last_seq: 0,
+            };
+            assert!(s.put_attempt(&forged).is_err());
+        }
+        let s = ReceiptStore::open(&dir).unwrap();
+        assert!(s.get_receipt(&task, 1).is_none(), "forged commit must not become a receipt");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
