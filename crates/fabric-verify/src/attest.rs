@@ -120,6 +120,14 @@ fn parse_subjects(v: &serde_json::Value) -> Result<Vec<Subject>, AttestError> {
                 let hex = hex.as_str().ok_or_else(|| {
                     AttestError::Malformed(format!("`subject[{i}]` digest `{algo}` must be a string"))
                 })?;
+                // A digest that is not non-empty hex can never match a real
+                // artifact; accepting it files evidence under a subject that
+                // is unmatchable-by-construction (shape validation, row 54).
+                if hex.is_empty() || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(AttestError::Malformed(format!(
+                        "`subject[{i}]` digest `{algo}` must be non-empty hex"
+                    )));
+                }
                 digest.insert(algo.to_lowercase(), hex.to_lowercase());
             }
             Ok(Subject { name, digest })
@@ -165,6 +173,20 @@ pub fn parse_dsse_envelope(json: &[u8]) -> Result<DsseEnvelope, AttestError> {
                 .get("keyid")
                 .and_then(|k| k.as_str())
                 .ok_or_else(|| AttestError::Malformed(format!("`signatures[{i}]` missing `keyid`")))?;
+            // A keyid with no signature bytes is not an absent signature
+            // (that is `signatures: []`, recorded honestly); it is a forged
+            // claim of signing. DSSE requires `sig` per entry — reject
+            // entries without non-empty, base64-decodable sig bytes.
+            let sig_b64 = sig
+                .get("sig")
+                .and_then(|k| k.as_str())
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| {
+                    AttestError::Malformed(format!("`signatures[{i}]` missing non-empty `sig`"))
+                })?;
+            base64_decode(sig_b64).map_err(|e| {
+                AttestError::Malformed(format!("`signatures[{i}]` bad base64 sig: {e}"))
+            })?;
             key_ids.push(keyid.to_string());
         }
     }
@@ -397,6 +419,37 @@ mod tests {
             "payload": "e30=", "signatures": []}"#;
         let err = parse_dsse_envelope(env.as_bytes()).unwrap_err();
         assert!(matches!(err, AttestError::UnsupportedType(_)));
+    }
+
+    #[test]
+    fn rejects_keyid_without_signature_bytes() {
+        // Forged claim of signing: keyid present, sig absent/empty/garbage.
+        for sigs in [
+            r#"[{"keyid": "key-aaa"}]"#,
+            r#"[{"keyid": "key-aaa", "sig": ""}]"#,
+            r#"[{"keyid": "key-aaa", "sig": "!!!"}]"#,
+        ] {
+            let env = format!(
+                r#"{{"payloadType": "application/vnd.in-toto+json", "payload": "e30=", "signatures": {sigs}}}"#
+            );
+            let err = parse_dsse_envelope(env.as_bytes()).unwrap_err();
+            assert!(matches!(err, AttestError::Malformed(_)), "{sigs}: {err}");
+        }
+    }
+
+    #[test]
+    fn rejects_non_hex_subject_digest() {
+        let bad = r#"{"_type": "https://in-toto.io/Statement/v1",
+            "subject": [{"name": "app.bin", "digest": {"sha256": "not-hex!"}}],
+            "predicateType": "x", "predicate": {}}"#;
+        assert!(matches!(
+            parse_statement(bad.as_bytes()).unwrap_err(),
+            AttestError::Malformed(_)
+        ));
+        let empty = r#"{"_type": "https://in-toto.io/Statement/v1",
+            "subject": [{"name": "app.bin", "digest": {"sha256": ""}}],
+            "predicateType": "x", "predicate": {}}"#;
+        assert!(parse_statement(empty.as_bytes()).is_err());
     }
 
     #[test]
