@@ -232,7 +232,15 @@ mod tests {
     }
 
     fn tmpdir(name: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("fabric-copilot-test-{name}"));
+        // Unique per process+call: fixed names race when two test binaries
+        // (or lanes) run this suite concurrently — remove_dir_all in one
+        // deletes the other's fake gh mid-probe (observed flake 2026-12-24).
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let d = std::env::temp_dir().join(format!(
+            "fabric-copilot-test-{name}-{}-{seq}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -245,7 +253,8 @@ mod tests {
             std::env::var_os("FABRIC_COPILOT_GH_BIN").is_none(),
             "test pollution: FABRIC_COPILOT_GH_BIN is set"
         );
-        CopilotProbe::new(bin, Duration::from_secs(5)).probe()
+        // 30s: fake-gh probes flaked at 5s under full-suite + multi-lane CPU load.
+        CopilotProbe::new(bin, Duration::from_secs(30)).probe()
     }
 
     #[test]
