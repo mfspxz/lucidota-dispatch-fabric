@@ -34,3 +34,15 @@ fn register_all_on_current_host_end_to_end() {
     // verified-trust claim is produced from an unverified envelope.
     assert!(host.call(&bare, "fv", "parse_dsse_envelope", json!({"json":"{}"})).is_err());
 }
+
+#[test]
+fn register_all_is_atomic_when_a_codon_is_taken() {
+    use fabric_organelle::FabricSpec;
+    use std::sync::Arc;
+    let host = Host::new();
+    host.register(Arc::new(FabricSpec)).expect("fp alone");
+    // register_all must refuse without registering fe/fv/fb.
+    assert!(register_all(&host).is_err());
+    let codons: Vec<String> = host.list_manifests().iter().map(|m| m.codon.clone()).collect();
+    assert_eq!(codons, vec!["fp".to_string()], "no partial registration: {codons:?}");
+}

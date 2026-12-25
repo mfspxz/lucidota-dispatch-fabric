@@ -383,6 +383,15 @@ impl Organelle for FabricDriver {
 
 /// Register all four organelles on a host. Returns the codons registered.
 pub fn register_all(host: &Arc<organelle_host::Host>) -> Result<Vec<String>, String> {
+    // Atomicity guard: refuse before registering anything if any codon is
+    // already taken, so a failed register_all never leaves a partial set
+    // (fp live, fe/fv/fb missing) that a retry then cannot repair.
+    let existing: Vec<String> = host.list_manifests().iter().map(|m| m.codon.clone()).collect();
+    for codon in ["fp", "fe", "fv", "fb"] {
+        if existing.iter().any(|c| c == codon) {
+            return Err(format!("{codon} already registered; register_all refused, nothing registered"));
+        }
+    }
     for (org, codon) in [
         (Arc::new(FabricSpec) as Arc<dyn Organelle>, "fp"),
         (Arc::new(FabricDispatch::new()) as Arc<dyn Organelle>, "fe"),
