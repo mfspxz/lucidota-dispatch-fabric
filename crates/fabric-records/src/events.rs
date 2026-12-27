@@ -56,7 +56,7 @@ impl FabricEvent {
     }
 }
 
-/// Typed payloads for the nine lifecycle operations.
+/// Typed payloads for the lifecycle operations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum EventPayload {
@@ -122,6 +122,10 @@ pub enum EventPayload {
         /// Human-readable cause naming the offending receipt file.
         cause: String,
     },
+    /// Orphan recovery acted on a RUNNING attempt at driver startup
+    /// (expired lease requeued, live lease left alone, or a racing
+    /// settlement observed). `action` is the machine-readable outcome.
+    Recover { action: String },
     /// A reservation or workspace was released without dispatch.
     Release {
         /// What was released, as a machine-readable code.
@@ -196,6 +200,7 @@ mod tests {
             EventPayload::ReceiptRejected {
                 cause: "receipt abc123.receipt.json fails to parse: bad json".to_string(),
             },
+            EventPayload::Recover { action: "requeued:1->2".to_string() },
             EventPayload::Release { reason: "superseded".to_string() },
         ];
         for p in payloads {

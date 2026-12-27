@@ -40,15 +40,23 @@
 use crate::backend::{Inbox, Outbox};
 use crate::config::DriverConfig;
 use fabric_dispatch::envelope::{create_envelope, DispatchEnvelope, EnvelopeLimits};
+use fabric_dispatch::idem::{
+    DurableEffectLog, EffectKind, EffectReceipt, IdempotencyLog, IdempotentOutcome,
+};
+use fabric_dispatch::orphan::{
+    recover_orphans, AttemptRecord as DurableAttempt, DurableState, FileDurableState,
+    RecoveryAction,
+};
 use fabric_graph::ready::{ready_tasks, GateVerdicts};
 use fabric_graph::{DepEdge, EdgeKind, TaskGraph, TaskNode};
 use fabric_records::chain::{EventLog, EventRecord};
 use fabric_records::events::{EventPayload, FabricEvent};
+use fabric_records::receipts::{AttemptJournal, AttemptStatus, ReceiptStore};
 use fabric_records::store::digest_bytes;
 use fabric_spec::render::{render_prompt, RenderedPrompt, SharedContracts};
 use fabric_types::{
     AcceptancePredicate, BackoffKind, EndpointId, FabricError, RetryPolicy, Scope, TaskClass,
-    TaskContract, TaskId, Verdict,
+    TaskContract, TaskId, TaskState, Verdict,
 };
 use fabric_verify::exec::{execute, ExecConfig, ExecOutcome};
 use fabric_verify::predicates::{
@@ -128,6 +136,11 @@ pub struct TaskOutcome {
     /// confinement escape must not look like an ordinary test failure
     /// (DS1-003).
     pub scope_violations: Vec<String>,
+    /// Committed transactional attempt-receipt digest (fabric-records
+    /// ReceiptStore) for a passing gate; None on fail/unstarted — an
+    /// uncommitted attempt is never a receipt.
+    #[serde(default)]
+    pub attempt_receipt_digest: Option<String>,
 }
 
 /// DRV-01: what `run()` returns.
@@ -141,6 +154,10 @@ pub struct DriverReport {
     /// True when `verifiers_path` was `None`: gates came from receipt claims
     /// (shape + digest linkage), not from verifier verdicts.
     pub verification_degraded: bool,
+    /// Orphan-recovery actions taken at startup over durable attempt
+    /// state (empty on a fresh run root).
+    #[serde(default)]
+    pub recovered_orphans: Vec<String>,
 }
 
 // --- Manifest ---------------------------------------------------------------
@@ -329,6 +346,53 @@ impl Driver {
         };
 
         let mut log = load_event_log(&run_dir)?;
+
+        // Durable wiring (nim296 rows 49-51): concrete attempt state,
+        // guarded effect log, and transactional receipt store under
+        // records/ — created before the run-state baselines below so
+        // driver-owned names are baseline, never scope violations.
+        // Startup orphan recovery runs over whatever a crashed previous
+        // process left RUNNING; every action is chained as a Recover
+        // event and surfaced in the report. Corrupt durable state fails
+        // the run closed here, before any dispatch.
+        let records_dir = run_dir.join("records");
+        std::fs::create_dir_all(&records_dir).map_err(|e| {
+            DriverError::Record(format!("cannot create records dir: {e}"))
+        })?;
+        let mut attempt_state =
+            FileDurableState::open(&records_dir.join("attempts.jsonl"))?;
+        let mut effect_log = DurableEffectLog::open(&records_dir.join("effects.jsonl"))?;
+        let mut receipt_store = ReceiptStore::open(&records_dir.join("receipts"))?;
+        let mut recovered_orphans: Vec<String> = Vec::new();
+        for action in recover_orphans(&mut attempt_state, now_ms())? {
+            let (task_id, attempt, label) = match &action {
+                RecoveryAction::Requeued { task_id, from_attempt, to_attempt } => (
+                    task_id.clone(),
+                    *from_attempt,
+                    format!("requeued:{from_attempt}->{to_attempt}"),
+                ),
+                RecoveryAction::LeaseLive { task_id, attempt } => {
+                    (task_id.clone(), *attempt, "lease-live".to_string())
+                }
+                RecoveryAction::AlreadySettled { task_id, attempt } => {
+                    (task_id.clone(), *attempt, "already-settled".to_string())
+                }
+            };
+            log.append(
+                FabricEvent::new(
+                    now_ms(),
+                    task_id.clone(),
+                    attempt,
+                    EventPayload::Recover { action: label.clone() },
+                )
+                .map_err(|e| DriverError::Record(format!("event: {e:?}")))?,
+            );
+            recovered_orphans.push(format!("{task_id}#{attempt}:{label}"));
+        }
+        if !recovered_orphans.is_empty() {
+            persist_events(&run_dir, &log)?;
+        }
+        let mut attempt_receipt_digests: HashMap<TaskId, String> = HashMap::new();
         let mut gates: GateVerdicts = HashMap::new();
         let mut attempts: HashMap<TaskId, u32> = HashMap::new();
         let mut waves_waited: HashMap<TaskId, u32> = HashMap::new();
@@ -519,8 +583,65 @@ impl Driver {
                 )
                 .map_err(|e| DriverError::Dispatch(format!("{task_id}: {e:?}")))?;
                 let digest = envelope.envelope_digest();
+                // Guarded effect (row 49): reserve durably BEFORE the
+                // outbox write (the external effect), confirm after with
+                // the envelope digest as evidence. A ReservedUnknown on
+                // restart reconciles against outbox presence — the file
+                // is the evidence the effect happened; without it the
+                // run fails closed instead of blindly re-sending.
+                let effect_key = IdempotencyLog::derive_key(
+                    &digest,
+                    EffectKind::ArtifactWrite,
+                    attempt,
+                )?;
+                match effect_log.reserve_fenced(
+                    effect_key.clone(),
+                    EffectKind::ArtifactWrite,
+                    task_id.clone(),
+                    attempt,
+                    now_ms(),
+                    attempt,
+                )? {
+                    IdempotentOutcome::FirstTime
+                    | IdempotentOutcome::AlreadyPerformed(_) => {}
+                    IdempotentOutcome::ReservedUnknown { .. }
+                        if outbox.path_for(&digest).exists() => {}
+                    IdempotentOutcome::ReservedUnknown { reserved_ms } => {
+                        return Err(DriverError::Dispatch(format!(
+                            "{task_id}: effect {effect_key} reserved at {reserved_ms} with unknown outcome and no outbox envelope; reconcile manually, refusing to re-send"
+                        )));
+                    }
+                }
                 outbox.write_envelope(&envelope)?;
+                effect_log.confirm_fenced(
+                    EffectReceipt::new(
+                        effect_key,
+                        EffectKind::ArtifactWrite,
+                        task_id.clone(),
+                        attempt,
+                        now_ms(),
+                        digest.clone(),
+                    )?,
+                    None,
+                    attempt,
+                )?;
                 envelope_names.insert(format!("{digest}.json"));
+                // Durable attempt (row 50): RUNNING with a lease covering
+                // the envelope timeout, so a crashed driver leaves a
+                // recoverable orphan, not a silent gap.
+                mark_attempt_running(&mut attempt_state, task_id, attempt)?;
+                // Transactional receipt (row 51): begin now; it becomes
+                // a receipt only on a passing gate with evidence.
+                match receipt_store.get_attempt(task_id, attempt)? {
+                    None => receipt_store.begin_attempt(task_id, attempt)?,
+                    Some(rec) if rec.status == AttemptStatus::Running => {}
+                    Some(rec) => {
+                        return Err(DriverError::Record(format!(
+                            "{task_id}#{attempt}: receipt store already {:?}; refusing to redispatch a settled attempt",
+                            rec.status
+                        )));
+                    }
+                }
 
                 log.append(
                     FabricEvent::new(
@@ -599,6 +720,7 @@ impl Driver {
                         &envelope_names,
                     )?;
                 }
+                settle_attempt(&mut attempt_state, &task_id, attempt, false)?;
                 gates.insert(task_id.clone(), Verdict::Fail);
                 receipt_errors.insert(task_id, problem.error.clone());
             }
@@ -694,6 +816,31 @@ impl Driver {
                             verdict = Verdict::Fail;
                         }
                     }
+                }
+                // Settle durable state from the FINAL verdict (scope and
+                // snapshot already applied): pass commits the attempt
+                // receipt with the worker receipt digest as evidence;
+                // fail leaves it uncommitted (invisible to readers).
+                settle_attempt(&mut attempt_state, &task_id, attempt, verdict.is_pass())?;
+                if verdict.is_pass() {
+                    let already = receipt_store
+                        .get_attempt(&task_id, attempt)?
+                        .map(|r| {
+                            r.evidence.iter().any(|e| {
+                                e.name == "worker-receipt" && e.digest == receipt.file_digest
+                            })
+                        })
+                        .unwrap_or(false);
+                    if !already {
+                        receipt_store.record_evidence(
+                            &task_id,
+                            attempt,
+                            "worker-receipt",
+                            &receipt.file_digest,
+                        )?;
+                    }
+                    let committed = receipt_store.commit_attempt(&task_id, attempt)?;
+                    attempt_receipt_digests.insert(task_id.clone(), committed);
                 }
                 log.append(
                     FabricEvent::new(
@@ -812,6 +959,7 @@ impl Driver {
                     verdict_digest: verdict_digests.get(id).cloned(),
                     receipt_error: receipt_errors.get(id).cloned(),
                     scope_violations: scope_violations.get(id).cloned().unwrap_or_default(),
+                    attempt_receipt_digest: attempt_receipt_digests.get(id).cloned(),
                 }
             })
             .collect();
@@ -822,7 +970,87 @@ impl Driver {
             tasks,
             run_dir,
             verification_degraded,
+            recovered_orphans,
         })
+    }
+}
+
+/// Mark an attempt RUNNING in durable state with a lease covering the
+/// envelope timeout (600s). CAS from any existing record (e.g. the Ready
+/// record orphan recovery wrote); a lost CAS fails the dispatch closed.
+fn mark_attempt_running(
+    state: &mut FileDurableState,
+    task_id: &TaskId,
+    attempt: u32,
+) -> Result<(), DriverError> {
+    let lease_expires_ms = now_ms().saturating_add(600_000);
+    match state.get_attempt(task_id, attempt) {
+        Some(cur) => {
+            let next = DurableAttempt {
+                state: TaskState::Running,
+                lease_holder: "driver".to_string(),
+                lease_expires_ms,
+                version: cur.version.checked_add(1).ok_or_else(|| {
+                    DriverError::Record(format!("{task_id}#{attempt}: version overflow"))
+                })?,
+                ..cur.clone()
+            };
+            if !state.compare_and_swap(&next, cur.version)? {
+                return Err(DriverError::Record(format!(
+                    "{task_id}#{attempt}: attempt state changed under dispatch (CAS lost)"
+                )));
+            }
+            Ok(())
+        }
+        None => Ok(state.put_attempt(&DurableAttempt {
+            task_id: task_id.clone(),
+            attempt,
+            state: TaskState::Running,
+            lease_holder: "driver".to_string(),
+            lease_expires_ms,
+            version: 0,
+        })?),
+    }
+}
+
+/// Settle a gated attempt in durable state: Succeeded on pass, Failed
+/// otherwise. A missing record (attempt dispatched before this wiring
+/// existed) is recorded fresh at its terminal state; a lost CAS fails
+/// closed rather than leaving RUNNING to be orphan-recovered wrongly.
+fn settle_attempt(
+    state: &mut FileDurableState,
+    task_id: &TaskId,
+    attempt: u32,
+    passed: bool,
+) -> Result<(), DriverError> {
+    let terminal = if passed { TaskState::Succeeded } else { TaskState::Failed };
+    match state.get_attempt(task_id, attempt) {
+        Some(cur) if cur.state == terminal => Ok(()),
+        Some(cur) => {
+            let next = DurableAttempt {
+                state: terminal,
+                lease_holder: String::new(),
+                lease_expires_ms: 0,
+                version: cur.version.checked_add(1).ok_or_else(|| {
+                    DriverError::Record(format!("{task_id}#{attempt}: version overflow"))
+                })?,
+                ..cur.clone()
+            };
+            if !state.compare_and_swap(&next, cur.version)? {
+                return Err(DriverError::Record(format!(
+                    "{task_id}#{attempt}: attempt state changed under settle (CAS lost)"
+                )));
+            }
+            Ok(())
+        }
+        None => Ok(state.put_attempt(&DurableAttempt {
+            task_id: task_id.clone(),
+            attempt,
+            state: terminal,
+            lease_holder: String::new(),
+            lease_expires_ms: 0,
+            version: 0,
+        })?),
     }
 }
 

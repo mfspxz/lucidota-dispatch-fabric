@@ -1,0 +1,13 @@
+[package]
+name = "fabric-host"
+version = "0.1.0"
+edition = "2021"
+description = "Production composition root for the dispatch fabric: registers fp/fe/fv/fb into a live organelle host, serves them over argv and stdin-JSONL transports, and consumes fabric-adapters for local inference"
+
+[dependencies]
+fabric-organelle = { path = "../fabric-organelle" }
+fabric-adapters = { path = "../fabric-adapters" }
+fabric-types = { path = "../fabric-types" }
+organelle-host = { path = "../../../organelles/crates/organelle-host" }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "macros", "time"] }

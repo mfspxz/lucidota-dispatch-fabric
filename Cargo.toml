@@ -13,5 +13,6 @@ members = [
     "crates/fabric-organelles",
     "crates/fabric-driver",
     "crates/fabric-organelle",
+    "crates/fabric-host",
 ]
 resolver = "2"
