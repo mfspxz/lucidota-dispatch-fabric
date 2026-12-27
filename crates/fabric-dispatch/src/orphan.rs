@@ -100,8 +100,33 @@ pub fn recover_orphans(
 ) -> Result<Vec<RecoveryAction>> {
     let mut actions = Vec::new();
     for record in store.running_attempts() {
+        // Defensive: a store returning a non-RUNNING record must not have it
+        // cancelled/requeued by recovery.
+        if record.state != TaskState::Running {
+            continue;
+        }
         if !record.lease_expired(now_ms) {
             actions.push(RecoveryAction::LeaseLive {
+                task_id: record.task_id.clone(),
+                attempt: record.attempt,
+            });
+            continue;
+        }
+        // Checked arithmetic: a hostile/corrupt record at u64::MAX/u32::MAX
+        // must fail closed (AlreadySettled), never panic or wrap.
+        let (Some(next_version), Some(next_attempt)) =
+            (record.version.checked_add(1), record.attempt.checked_add(1))
+        else {
+            actions.push(RecoveryAction::AlreadySettled {
+                task_id: record.task_id.clone(),
+                attempt: record.attempt,
+            });
+            continue;
+        };
+        // Never blind-overwrite an existing attempt N+1 (duplicate/racing
+        // recovery): if it already exists, this attempt is settled.
+        if store.get_attempt(&record.task_id, next_attempt).is_some() {
+            actions.push(RecoveryAction::AlreadySettled {
                 task_id: record.task_id.clone(),
                 attempt: record.attempt,
             });
@@ -110,7 +135,7 @@ pub fn recover_orphans(
         let cancelled = AttemptRecord {
             state: TaskState::Cancelled,
             lease_holder: "recovery".to_string(),
-            version: record.version + 1,
+            version: next_version,
             ..record.clone()
         };
         if !store.compare_and_swap(&cancelled, record.version)? {
@@ -122,7 +147,7 @@ pub fn recover_orphans(
         }
         let next = AttemptRecord {
             task_id: record.task_id.clone(),
-            attempt: record.attempt + 1,
+            attempt: next_attempt,
             state: TaskState::Ready,
             lease_holder: String::new(),
             lease_expires_ms: 0,
@@ -264,6 +289,44 @@ mod tests {
     #[test]
     fn empty_store_recovers_nothing() {
         let mut s = MemStore::default();
+        assert_eq!(recover_orphans(&mut s, 10_000).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn overflow_and_existing_next_attempt_fail_closed() {
+        // version at u64::MAX: no panic/wrap, no requeue.
+        let mut s = MemStore::default();
+        let mut r = running("T005", 1, 100);
+        r.version = u64::MAX;
+        s.put_attempt(&r).unwrap();
+        let actions = recover_orphans(&mut s, 10_000).unwrap();
+        assert!(matches!(actions[0], RecoveryAction::AlreadySettled { .. }));
+        assert!(s.get_attempt(&TaskId::new("T005").unwrap(), 2).is_none());
+        // Existing attempt N+1 is never overwritten.
+        let mut s = MemStore::default();
+        s.put_attempt(&running("T006", 1, 100)).unwrap();
+        let mut existing = running("T006", 2, 99_999);
+        existing.state = TaskState::Ready;
+        existing.lease_holder = "keep-me".to_string();
+        s.put_attempt(&existing).unwrap();
+        let actions = recover_orphans(&mut s, 10_000).unwrap();
+        assert!(matches!(actions[0], RecoveryAction::AlreadySettled { .. }));
+        let kept = s.get_attempt(&TaskId::new("T006").unwrap(), 2).unwrap();
+        assert_eq!(kept.lease_holder, "keep-me");
+        // Non-RUNNING records returned by a buggy store are left alone.
+        let s = MemStore::default();
+        let mut done = running("T007", 1, 100);
+        done.state = TaskState::Cancelled;
+        // MemStore::running_attempts filters, so wrap it:
+        struct Buggy(MemStore);
+        impl DurableState for Buggy {
+            fn get_attempt(&self, t: &TaskId, a: u32) -> Option<AttemptRecord> { self.0.get_attempt(t, a) }
+            fn put_attempt(&mut self, r: &AttemptRecord) -> Result<()> { self.0.put_attempt(r) }
+            fn compare_and_swap(&mut self, r: &AttemptRecord, v: u64) -> Result<bool> { self.0.compare_and_swap(r, v) }
+            fn running_attempts(&self) -> Vec<AttemptRecord> { self.0.map.values().cloned().collect() }
+        }
+        let mut s = Buggy(s);
+        s.put_attempt(&done).unwrap();
         assert_eq!(recover_orphans(&mut s, 10_000).unwrap(), vec![]);
     }
 
